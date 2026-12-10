@@ -1,0 +1,29 @@
+# Dependencies & virtual environments
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build outputs & caches
+.next/
+out/
+build/
+dist/
+*.tsbuildinfo
+
+# Local environment secrets
+.env
+.env.local
+.env.*.local
+
+# Local SQLite database
+*.db
+*.sqlite
+*.sqlite3
+
+# Local editor/agent runtime artifacts
+.github/modernize/
+.DS_Store
+Thumbs.db
