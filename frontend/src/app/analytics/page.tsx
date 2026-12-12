@@ -1,19 +1,21 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   Activity,
   ArrowLeft,
-  Brain,
   CheckCircle2,
   Database,
   Gauge,
+  Moon,
   RefreshCw,
+  Sun,
   Zap,
 } from "lucide-react";
 import { useTransit } from "@/context/TransitContext";
 import { fetchAnalyticsOverview, retrainDelayModel } from "@/lib/api";
+import { formatRouteTitle } from "@/lib/formatTransit";
 import { AnalyticsOverview, RetrainResult } from "@/types/transit";
 import {
   CongestedRoutesBarChart,
@@ -22,7 +24,10 @@ import {
 
 export default function AnalyticsPage() {
   const router = useRouter();
-  const { buses, dataSource } = useTransit();
+  const { buses, dataSource, theme, toggleTheme } = useTransit();
+  const busesRef = useRef(buses);
+  busesRef.current = buses;
+
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [retraining, setRetraining] = useState(false);
@@ -31,13 +36,17 @@ export default function AnalyticsPage() {
   );
 
   const loadOverview = useCallback(async () => {
-    const data = await fetchAnalyticsOverview(buses);
+    const data = await fetchAnalyticsOverview(busesRef.current);
     setOverview(data);
     setLoading(false);
-  }, [buses]);
+  }, []);
 
   useEffect(() => {
     void loadOverview();
+    const timer = setInterval(() => {
+      void loadOverview();
+    }, 15000);
+    return () => clearInterval(timer);
   }, [loadOverview]);
 
   const handleRetrain = async () => {
@@ -51,202 +60,220 @@ export default function AnalyticsPage() {
   };
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-[#0B0F14]">
+    <div className="flex h-full w-full flex-col overflow-hidden bg-canvas">
       {/* Header */}
-      <header className="flex shrink-0 items-center justify-between border-b border-[#2C2C2E] bg-[#0B0F14] px-4 py-3">
-        <div className="flex items-center gap-2.5">
+      <header className="flex shrink-0 items-center justify-between border-b border-line bg-surface px-4 py-3">
+        <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={() => router.push("/")}
             aria-label="Back to Home Map"
-            className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#2C2C2E] bg-zinc-950 text-white hover:bg-[#1C1C1E]"
+            className="flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-canvas text-ink hover:bg-subtle"
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
           <div>
-            <h1 className="text-[15px] font-bold text-white">
-              Transit Analytics
+            <h1 className="text-[16px] font-bold text-ink">
+              Hyderabad Fleet Analytics
             </h1>
-            <p className="text-[11px] text-[#A1A1AA]">
-              ML Delay Engine •{" "}
-              {dataSource === "live_tgsrtc" ? "Live TGSRTC" : "Hyderabad Fleet"}
+            <p className="text-[12px] text-muted">
+              Corridor speeds &amp; schedule health •{" "}
+              {dataSource === "live_tgsrtc" ? "TGSRTC Live" : "Offline"}
             </p>
           </div>
         </div>
 
-        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-[#10B981]">
-          <Brain className="h-3 w-3" />
-          {overview?.model_version ?? "hgb-v1"}
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="hidden rounded-full border border-line bg-subtle px-2.5 py-1 text-[11px] font-semibold text-muted sm:inline-block">
+            {overview?.model_version ?? "hgb-v1"}
+          </span>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            aria-label={
+              theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"
+            }
+            className="flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-canvas text-ink hover:bg-subtle"
+          >
+            {theme === "dark" ? (
+              <Sun className="h-4 w-4" />
+            ) : (
+              <Moon className="h-4 w-4" />
+            )}
+          </button>
+        </div>
       </header>
 
       {/* Scrollable Body */}
-      <main className="flex-1 space-y-4 overflow-y-auto px-4 py-4 pb-8">
-        {/* 4 Compact KPI Cards */}
-        <div className="grid grid-cols-2 gap-2.5">
-          <div className="rounded-xl border border-[#2C2C2E] bg-zinc-950 p-3.5">
-            <div className="flex items-center justify-between text-[#A1A1AA]">
-              <span className="text-[11px] font-medium">Active Fleet</span>
-              <Activity className="h-3.5 w-3.5 text-[#10B981]" />
+      <main className="thin-scrollbar flex-1 overflow-y-auto px-4 py-4 pb-8 md:px-8 md:py-6">
+        <div className="mx-auto w-full max-w-5xl space-y-4">
+          {/* 4 Compact KPI Cards */}
+          <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4 md:gap-4">
+            <div className="rounded-xl border border-line bg-surface p-3.5 shadow-card">
+              <div className="flex items-center justify-between text-muted">
+                <span className="text-xs font-medium">Active fleet</span>
+                <Activity className="h-4 w-4 text-brand" />
+              </div>
+              <p className="mt-1.5 text-xl font-bold text-ink tabular-nums">
+                {overview ? overview.active_buses : "—"}
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted">
+                Verified GPS buses
+              </p>
             </div>
-            <p className="mt-1.5 text-xl font-bold text-white">
-              {overview ? overview.active_buses : "—"}
-            </p>
-            <p className="mt-0.5 text-[10px] text-[#A1A1AA]">
-              Hyderabad GPS buses
-            </p>
-          </div>
 
-          <div className="rounded-xl border border-[#2C2C2E] bg-zinc-950 p-3.5">
-            <div className="flex items-center justify-between text-[#A1A1AA]">
-              <span className="text-[11px] font-medium">Avg Speed</span>
-              <Gauge className="h-3.5 w-3.5 text-[#10B981]" />
+            <div className="rounded-xl border border-line bg-surface p-3.5 shadow-card">
+              <div className="flex items-center justify-between text-muted">
+                <span className="text-xs font-medium">Avg speed</span>
+                <Gauge className="h-4 w-4 text-brand" />
+              </div>
+              <p className="mt-1.5 text-xl font-bold text-ink tabular-nums">
+                {overview ? `${overview.avg_speed_kmh} km/h` : "—"}
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted">
+                Baseline 24 km/h
+              </p>
             </div>
-            <p className="mt-1.5 text-xl font-bold text-white">
-              {overview ? `${overview.avg_speed_kmh} km/h` : "—"}
-            </p>
-            <p className="mt-0.5 text-[10px] text-[#A1A1AA]">
-              Corridor baseline 24 km/h
-            </p>
-          </div>
 
-          <div className="rounded-xl border border-[#2C2C2E] bg-zinc-950 p-3.5">
-            <div className="flex items-center justify-between text-[#A1A1AA]">
-              <span className="text-[11px] font-medium">On-Time Fleet</span>
-              <CheckCircle2 className="h-3.5 w-3.5 text-[#10B981]" />
+            <div className="rounded-xl border border-line bg-surface p-3.5 shadow-card">
+              <div className="flex items-center justify-between text-muted">
+                <span className="text-xs font-medium">On-time fleet</span>
+                <CheckCircle2 className="h-4 w-4 text-live" />
+              </div>
+              <p className="mt-1.5 text-xl font-bold text-live tabular-nums">
+                {overview ? `${overview.on_time_pct}%` : "—"}
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted tabular-nums">
+                {overview ? `${overview.delayed_pct}% delayed` : "Loading..."}
+              </p>
             </div>
-            <p className="mt-1.5 text-xl font-bold text-[#10B981]">
-              {overview ? `${overview.on_time_pct}%` : "—"}
-            </p>
-            <p className="mt-0.5 text-[10px] text-[#A1A1AA]">
-              {overview ? `${overview.delayed_pct}% experiencing delay` : "Loading..."}
-            </p>
-          </div>
 
-          <div className="rounded-xl border border-[#2C2C2E] bg-zinc-950 p-3.5">
-            <div className="flex items-center justify-between text-[#A1A1AA]">
-              <span className="text-[11px] font-medium">Logged Snapshots</span>
-              <Database className="h-3.5 w-3.5 text-[#F59E0B]" />
-            </div>
-            <p className="mt-1.5 text-xl font-bold text-white">
-              {overview ? overview.total_logged_snapshots.toLocaleString() : "—"}
-            </p>
-            <p className="mt-0.5 text-[10px] text-[#A1A1AA]">
-              MAE {overview ? `${overview.model_mae}m` : "—"} • R²{" "}
-              {overview ? overview.model_r2 : "—"}
-            </p>
-          </div>
-        </div>
-
-        {/* Hourly Corridor Speed & Delay AreaChart */}
-        <section className="rounded-xl border border-[#2C2C2E] bg-zinc-950 p-3.5">
-          <div className="mb-2 flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold text-white">
-                Speed &amp; Predicted Delay by Hour
-              </h2>
-              <p className="text-[11px] text-[#A1A1AA]">
-                24h IST corridor trend (emerald = km/h, amber = delay min)
+            <div className="rounded-xl border border-line bg-surface p-3.5 shadow-card">
+              <div className="flex items-center justify-between text-muted">
+                <span className="text-xs font-medium">Logged snapshots</span>
+                <Database className="h-4 w-4 text-delay" />
+              </div>
+              <p className="mt-1.5 text-xl font-bold text-ink tabular-nums">
+                {overview ? overview.total_logged_snapshots.toLocaleString() : "—"}
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted tabular-nums">
+                MAE {overview ? `${overview.model_mae}m` : "—"} • R²{" "}
+                {overview ? overview.model_r2 : "—"}
               </p>
             </div>
           </div>
-          {loading || !overview ? (
-            <div className="flex h-52 items-center justify-center text-xs text-[#A1A1AA]">
-              Loading corridor telemetry...
-            </div>
-          ) : (
-            <CorridorSpeedDelayChart data={overview.hourly_trend} />
-          )}
-        </section>
 
-        {/* Top Congested Routes BarChart */}
-        <section className="rounded-xl border border-[#2C2C2E] bg-zinc-950 p-3.5">
-          <div className="mb-2">
-            <h2 className="text-sm font-semibold text-white">
-              Top Congested Routes Right Now
-            </h2>
-            <p className="text-[11px] text-[#A1A1AA]">
-              ML-predicted delay minutes by route number
-            </p>
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {/* Hourly Corridor Speed & Delay AreaChart */}
+            <section className="rounded-xl border border-line bg-surface p-4 shadow-card">
+              <div className="mb-2">
+                <h2 className="text-sm font-semibold text-ink">
+                  Speed &amp; expected delay by hour
+                </h2>
+                <p className="text-xs text-muted">
+                  24h IST trend (maroon = km/h, amber = delay min)
+                </p>
+              </div>
+              {loading || !overview ? (
+                <div className="flex h-52 items-center justify-center text-xs text-muted">
+                  Loading corridor telemetry...
+                </div>
+              ) : (
+                <CorridorSpeedDelayChart data={overview.hourly_trend} />
+              )}
+            </section>
+
+            {/* Top Congested Routes BarChart */}
+            <section className="rounded-xl border border-line bg-surface p-4 shadow-card">
+              <div className="mb-2">
+                <h2 className="text-sm font-semibold text-ink">
+                  Top congested routes right now
+                </h2>
+                <p className="text-xs text-muted">
+                  Estimated delay minutes by route
+                </p>
+              </div>
+              {loading || !overview ? (
+                <div className="flex h-48 items-center justify-center text-xs text-muted">
+                  Loading route congestion...
+                </div>
+              ) : (
+                <CongestedRoutesBarChart data={overview.top_delayed_routes} />
+              )}
+            </section>
           </div>
-          {loading || !overview ? (
-            <div className="flex h-48 items-center justify-center text-xs text-[#A1A1AA]">
-              Loading route congestion...
-            </div>
-          ) : (
-            <CongestedRoutesBarChart data={overview.top_delayed_routes} />
-          )}
-        </section>
 
-        {/* Top Fastest Corridors */}
-        {overview && overview.top_fastest_corridors.length > 0 && (
-          <section className="rounded-xl border border-[#2C2C2E] bg-zinc-950 p-3.5">
-            <div className="mb-2.5 flex items-center gap-1.5">
-              <Zap className="h-4 w-4 text-[#10B981]" />
-              <h2 className="text-sm font-semibold text-white">
-                Fastest Corridors Now
+          {/* Top Fastest Corridors */}
+          {overview && overview.top_fastest_corridors.length > 0 && (
+            <section className="rounded-xl border border-line bg-surface p-4 shadow-card">
+              <div className="mb-2.5 flex items-center gap-1.5">
+                <Zap className="h-4 w-4 text-live" />
+                <h2 className="text-sm font-semibold text-ink">
+                  Fastest corridors now
+                </h2>
+              </div>
+              <div className="space-y-2">
+                {overview.top_fastest_corridors.map((item) => {
+                  const { title } = formatRouteTitle(item.routeName);
+                  return (
+                    <button
+                      key={`fast-${item.busId}`}
+                      type="button"
+                      onClick={() =>
+                        router.push(`/bus/${encodeURIComponent(item.busId)}`)
+                      }
+                      className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-line bg-canvas px-3 py-2 text-left hover:bg-subtle"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5 pr-2">
+                        <span className="shrink-0 rounded-md bg-brand px-2 py-0.5 text-xs font-bold text-white tabular-nums">
+                          {item.routeNumber}
+                        </span>
+                        <span className="truncate text-xs font-medium text-ink">
+                          {title}
+                        </span>
+                      </div>
+                      <span className="shrink-0 text-xs font-bold text-live tabular-nums">
+                        {item.speedKmh} km/h
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Update Delay Model Card */}
+          <section className="rounded-xl border border-line bg-surface p-4 shadow-card">
+            <div className="mb-3">
+              <h2 className="text-sm font-semibold text-ink">
+                Delay estimation model
               </h2>
+              <p className="text-xs text-muted">
+                Recalibrate corridor estimates from historical vehicle logs
+              </p>
             </div>
-            <div className="space-y-2">
-              {overview.top_fastest_corridors.map((item) => (
-                <button
-                  key={`fast-${item.busId}`}
-                  type="button"
-                  onClick={() =>
-                    router.push(`/bus/${encodeURIComponent(item.busId)}`)
-                  }
-                  className="flex w-full items-center justify-between rounded-lg border border-[#2C2C2E] bg-[#0B0F14] px-3 py-2 text-left hover:border-[#10B981]"
-                >
-                  <div className="flex min-w-0 items-center gap-2 pr-2">
-                    <span className="shrink-0 rounded bg-[#10B981] px-2 py-0.5 text-[11px] font-bold text-[#09090B]">
-                      {item.routeNumber}
-                    </span>
-                    <span className="truncate text-xs text-white">
-                      {item.routeName}
-                    </span>
-                  </div>
-                  <span className="shrink-0 text-xs font-bold text-[#10B981]">
-                    {item.speedKmh} km/h
-                  </span>
-                </button>
-              ))}
-            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleRetrain()}
+              disabled={retraining}
+              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-brand py-2.5 text-sm font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${retraining ? "animate-spin" : ""}`}
+              />
+              <span>{retraining ? "Updating model..." : "Update delay model"}</span>
+            </button>
+
+            {retrainFeedback && (
+              <p className="mt-2.5 text-center text-xs font-medium text-live tabular-nums">
+                Updated on {retrainFeedback.sample_count} samples (
+                {retrainFeedback.real_log_count} live logs) • MAE{" "}
+                {retrainFeedback.mae} min • R² {retrainFeedback.r2}
+              </p>
+            )}
           </section>
-        )}
-
-        {/* Retrain ML Model Card */}
-        <section className="rounded-xl border border-[#2C2C2E] bg-zinc-950 p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <div>
-              <h2 className="text-sm font-semibold text-white">
-                Delay Prediction Model
-              </h2>
-              <p className="text-[11px] text-[#A1A1AA]">
-                HistGradientBoosting trained on live vehicle_logs
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void handleRetrain()}
-            disabled={retraining}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#10B981] py-3 text-sm font-bold text-[#09090B] transition-opacity hover:opacity-95 disabled:opacity-60"
-          >
-            <RefreshCw
-              className={`h-4 w-4 ${retraining ? "animate-spin" : ""}`}
-            />
-            <span>{retraining ? "Retraining Model..." : "Retrain ML Model"}</span>
-          </button>
-
-          {retrainFeedback && (
-            <p className="mt-2.5 text-center text-xs font-medium text-[#10B981]">
-              Retrained on {retrainFeedback.sample_count} samples (
-              {retrainFeedback.real_log_count} live logs) • MAE{" "}
-              {retrainFeedback.mae} mins • R² {retrainFeedback.r2}
-            </p>
-          )}
-        </section>
+        </div>
       </main>
     </div>
   );

@@ -13,7 +13,8 @@ class Settings(BaseSettings):
         "https://maps.reclaim.city/tgsrtc/rt/trip_updates.pb"
     )
     tgsrtc_gtfs_zip_url: str = "https://maps.reclaim.city/gtfs/tgsrtc.zip"
-    mock_mode: str = "auto"  # auto | true | false
+    mock_mode: str = "false"  # false | true (strict real-time by default)
+    allow_simulator_fallback: bool = False
     gemini_api_key: str = ""
     tomtom_api_key: str = ""
     poll_interval_seconds: int = 15

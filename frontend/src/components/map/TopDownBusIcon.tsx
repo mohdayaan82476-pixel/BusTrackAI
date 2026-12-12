@@ -9,37 +9,39 @@ export interface TopDownBusIconProps {
   bearing?: number;
   speedKmh?: number;
   motionState?: BusMotionState;
+  brandColor?: string;
   selected?: boolean;
+  dimmed?: boolean;
   compact?: boolean;
   showLiveMotionBadge?: boolean;
   onClick?: () => void;
 }
 
-const STATUS_ACCENT: Record<BusStatusSeverity, string> = {
-  on_time: "#10B981",
-  minor_delay: "#F59E0B",
-  heavy_delay: "#EF4444",
+const STATUS_DOT: Record<BusStatusSeverity, string> = {
+  on_time: "#15803D",
+  minor_delay: "#D97706",
+  heavy_delay: "#DC2626",
 };
 
 const MOTION_BADGE_CONFIG: Record<
   BusMotionState,
-  { label: string; dotClass: string }
+  { label: string; dotColor: string }
 > = {
   moving: {
-    label: "Moving",
-    dotClass: "bg-emerald-400 animate-pulse",
+    label: "Live",
+    dotColor: "#15803D",
   },
   slow_traffic: {
-    label: "Slow Traffic",
-    dotClass: "bg-amber-400",
+    label: "Slow",
+    dotColor: "#D97706",
   },
   stopped: {
     label: "Stopped",
-    dotClass: "bg-rose-400",
+    dotColor: "#DC2626",
   },
   arrived: {
     label: "Arrived",
-    dotClass: "bg-emerald-400",
+    dotColor: "#15803D",
   },
 };
 
@@ -54,8 +56,8 @@ function resolveMotionState(
 }
 
 /**
- * Rapido-style top-down 2D rotating SVG bus marker (North = 0deg by default).
- * Only the SVG bus wrapper rotates along travel heading; route & motion micro-badges remain upright.
+ * Clean top-down 2D rotating bus marker (North = 0deg by default).
+ * Zero neon glow; uses flat TGSRTC brand colors and upright route & live speed tags.
  */
 export const TopDownBusIcon = memo(function TopDownBusIcon({
   routeNumber,
@@ -63,12 +65,13 @@ export const TopDownBusIcon = memo(function TopDownBusIcon({
   bearing = 0,
   speedKmh = 0,
   motionState,
+  brandColor = "#B91C1C",
   selected = false,
+  dimmed = false,
   compact = false,
   showLiveMotionBadge = true,
   onClick,
 }: TopDownBusIconProps) {
-  // Maintain shortest-arc continuous angle so 359deg -> 1deg never spins backward
   const unwrappedRef = useRef<number>(bearing);
   const prevRaw = unwrappedRef.current;
   const normPrev = ((prevRaw % 360) + 360) % 360;
@@ -85,31 +88,27 @@ export const TopDownBusIcon = memo(function TopDownBusIcon({
       : Math.max(1, Math.round(speedKmh));
 
   const svgWidth = selected ? 26 : compact ? 18 : 22;
-  const svgHeight = selected ? 48 : compact ? 33 : 40;
+  const svgHeight = selected ? 46 : compact ? 32 : 38;
 
-  const bodyFill = selected ? "#10B981" : "#F4F4F5";
-  const bodyStroke = selected ? "#047857" : "#D4D4D8";
-  const mirrorFill = selected ? "#065F46" : "#3F3F46";
-  const acFill = selected ? "#059669" : "#E4E4E7";
-  const acStroke = selected ? "#34D399" : "#D4D4D8";
-  const statusAccent = selected ? "#ECFDF5" : STATUS_ACCENT[severity];
+  const bodyFill = selected ? brandColor : "#FFFFFF";
+  const bodyStroke = selected ? "#FFFFFF" : brandColor;
+  const mirrorFill = selected ? "#111827" : "#4B5563";
+  const acFill = selected ? "rgba(255,255,255,0.22)" : "#F1F3F5";
+  const acStroke = selected ? "rgba(255,255,255,0.5)" : "#D1D5DB";
+  const statusAccent = selected ? "#FFFFFF" : STATUS_DOT[severity];
 
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={selected ? `Selected Bus ${routeNumber}` : `Bus ${routeNumber}`}
-      style={{ willChange: "transform" }}
-      className={`group relative flex items-center justify-center focus:outline-none ${
-        selected
-          ? "scale-110 z-50"
-          : "z-10 transition-transform duration-150 hover:scale-105 active:scale-95"
-      }`}
-    >
-      {/* Upright floating live speed & motion micro-badge above selected bus */}
+  const containerClass = `group relative flex items-center justify-center focus:outline-none transition-opacity duration-150 ${
+    selected ? "scale-110 z-20 opacity-100" : dimmed ? "z-10 opacity-45" : "z-10 opacity-100"
+  }`;
+
+  const content = (
+    <>
       {selected && showLiveMotionBadge && (
-        <span className="pointer-events-none absolute bottom-full mb-1.5 left-1/2 -translate-x-1/2 flex items-center gap-1 whitespace-nowrap rounded-full border border-white/15 bg-zinc-950/95 px-2 py-0.5 text-[9px] font-semibold leading-none text-zinc-100 shadow-md">
-          <span className={`h-1.5 w-1.5 rounded-full ${badge.dotClass}`} />
+        <span className="pointer-events-none absolute bottom-full mb-1.5 left-1/2 -translate-x-1/2 flex items-center gap-1.5 whitespace-nowrap rounded-full border border-line bg-surface px-2 py-0.5 text-[10px] font-semibold leading-none text-ink shadow-float tabular-nums">
+          <span
+            className="h-1.5 w-1.5 rounded-full"
+            style={{ backgroundColor: badge.dotColor }}
+          />
           <span>
             {resolvedMotion === "arrived"
               ? badge.label
@@ -118,24 +117,6 @@ export const TopDownBusIcon = memo(function TopDownBusIcon({
         </span>
       )}
 
-      {/* Subtle pulsing halo ring centered behind selected bus */}
-      {selected && (
-        <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
-          {resolvedMotion !== "stopped" && resolvedMotion !== "arrived" && (
-            <span
-              aria-hidden="true"
-              className="absolute h-11 w-11 rounded-full bg-emerald-500/30 animate-ping"
-              style={{ animationDuration: "2.1s" }}
-            />
-          )}
-          <span
-            aria-hidden="true"
-            className="absolute h-9 w-9 rounded-full bg-emerald-500/20 ring-1 ring-emerald-400/45"
-          />
-        </span>
-      )}
-
-      {/* Rotating top-down 2D bus SVG wrapper ONLY */}
       <span
         style={{
           transform: `rotate(${continuousBearing}deg)`,
@@ -150,13 +131,11 @@ export const TopDownBusIcon = memo(function TopDownBusIcon({
           viewBox="0 0 28 52"
           fill="none"
           xmlns="http://www.w3.org/2000/svg"
-          className="drop-shadow-[0_3px_4px_rgba(0,0,0,0.65)]"
+          className="drop-shadow-[0_2px_4px_rgba(0,0,0,0.35)]"
         >
-          {/* Side mirrors near front windshield */}
           <rect x="0.8" y="10.5" width="3" height="4.2" rx="1.2" fill={mirrorFill} />
           <rect x="24.2" y="10.5" width="3" height="4.2" rx="1.2" fill={mirrorFill} />
 
-          {/* Main rounded top-down bus body */}
           <rect
             x="3.5"
             y="2"
@@ -165,38 +144,14 @@ export const TopDownBusIcon = memo(function TopDownBusIcon({
             rx="6"
             fill={bodyFill}
             stroke={bodyStroke}
-            strokeWidth="1.2"
+            strokeWidth={selected ? "1.6" : "1.5"}
           />
 
-          {/* Subtle side window roof bevel lines */}
-          <rect
-            x="5.2"
-            y="4"
-            width="17.6"
-            height="44"
-            rx="4.4"
-            stroke={selected ? "#34D399" : "#FFFFFF"}
-            strokeOpacity={selected ? "0.45" : "0.65"}
-            strokeWidth="0.7"
-          />
-
-          {/* Headlights at front corners (pointing North) */}
-          <rect x="5.4" y="2.6" width="4" height="1.8" rx="0.9" fill="#FEF9C3" />
-          <rect x="18.6" y="2.6" width="4" height="1.8" rx="0.9" fill="#FEF9C3" />
-
-          {/* Dark panoramic front windshield */}
           <path
             d="M5.6 8.2C5.6 6.4 7.1 5.4 9.2 5.4H18.8C20.9 5.4 22.4 6.4 22.4 8.2L21.5 14.2C21.3 15.1 20.5 15.6 19.6 15.6H8.4C7.5 15.6 6.7 15.1 6.5 14.2L5.6 8.2Z"
-            fill="#09090B"
-          />
-          {/* Subtle windshield glass reflection */}
-          <path
-            d="M7.6 7.4L12.5 7.4L9.2 13.8H7.8L7.6 7.4Z"
-            fill="#FFFFFF"
-            fillOpacity="0.18"
+            fill="#111827"
           />
 
-          {/* Roof AC unit + status color accent */}
           <rect
             x="8"
             y="20"
@@ -207,25 +162,6 @@ export const TopDownBusIcon = memo(function TopDownBusIcon({
             stroke={acStroke}
             strokeWidth="0.9"
           />
-          <line
-            x1="10"
-            y1="23.5"
-            x2="18"
-            y2="23.5"
-            stroke={selected ? "#064E3B" : "#A1A1AA"}
-            strokeWidth="1"
-            strokeLinecap="round"
-          />
-          <line
-            x1="10"
-            y1="26.5"
-            x2="18"
-            y2="26.5"
-            stroke={selected ? "#064E3B" : "#A1A1AA"}
-            strokeWidth="1"
-            strokeLinecap="round"
-          />
-          {/* Status accent indicator strip */}
           <rect
             x="9.5"
             y="29.6"
@@ -235,27 +171,50 @@ export const TopDownBusIcon = memo(function TopDownBusIcon({
             fill={statusAccent}
           />
 
-          {/* Compact rear window */}
-          <rect x="7" y="43.5" width="14" height="3.6" rx="1.6" fill="#18181B" />
-
-          {/* Rear tail lights */}
-          <rect x="5.4" y="48.1" width="3.6" height="1.5" rx="0.75" fill="#EF4444" />
-          <rect x="19" y="48.1" width="3.6" height="1.5" rx="0.75" fill="#EF4444" />
+          <rect x="7" y="43.5" width="14" height="3.6" rx="1.6" fill="#1F2937" />
+          <rect x="5.4" y="48.1" width="3.6" height="1.5" rx="0.75" fill="#DC2626" />
+          <rect x="19" y="48.1" width="3.6" height="1.5" rx="0.75" fill="#DC2626" />
         </svg>
       </span>
 
-      {/* Non-rotating upright route number micro-badge below bus icon */}
       <span
-        className={`pointer-events-none absolute top-full mt-1 left-1/2 -translate-x-1/2 whitespace-nowrap rounded border px-1.5 py-0.5 font-bold leading-none shadow-sm ${
+        style={
           selected
-            ? "border-emerald-400/60 bg-zinc-950/95 text-[10px] text-emerald-300"
+            ? { backgroundColor: brandColor, color: "#FFFFFF", borderColor: brandColor }
+            : undefined
+        }
+        className={`pointer-events-none absolute top-full mt-1 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-md border px-1.5 py-0.5 font-bold leading-none shadow-card tabular-nums ${
+          selected
+            ? "text-[10px]"
             : compact
-              ? "border-white/15 bg-zinc-950/90 text-[9px] text-white"
-              : "border-white/15 bg-zinc-950/90 text-[10px] text-white"
+              ? "border-line bg-surface text-ink text-[9px]"
+              : "border-line bg-surface text-ink text-[10px]"
         }`}
       >
         {routeNumber}
       </span>
-    </button>
+    </>
+  );
+
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        aria-label={selected ? `Selected Bus ${routeNumber}` : `Bus ${routeNumber}`}
+        className={containerClass}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <div
+      aria-label={selected ? `Selected Bus ${routeNumber}` : `Bus ${routeNumber}`}
+      className={containerClass}
+    >
+      {content}
+    </div>
   );
 });

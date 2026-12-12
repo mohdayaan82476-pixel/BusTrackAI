@@ -2,6 +2,12 @@ export type BusStatusSeverity = "on_time" | "minor_delay" | "heavy_delay";
 
 export type BusMotionState = "moving" | "slow_traffic" | "stopped" | "arrived";
 
+export type BusLifecycleState = "live" | "signal_lost" | "trip_ended";
+
+export type ServiceType = "pushpak" | "express" | "ordinary";
+
+export type ServiceFilterChip = "city" | "pushpak" | "intercity";
+
 export type VoiceLanguage = "EN" | "TE" | "HI";
 
 export type ReportIssueType =
@@ -35,6 +41,8 @@ export interface BusTelemetry {
   bearing: number;
   speedKmh: number;
   motionState?: BusMotionState;
+  serviceType?: ServiceType;
+  isNightService?: boolean;
   distanceKm: number;
   etaMinutes: number;
   delayMinutes: number;
@@ -48,6 +56,17 @@ export interface BusTelemetry {
   /** Fractional index along routePath for smooth client-side simulation */
   pathProgress: number;
   updatedAt: string;
+  gpsUpdatedAt?: number | null;
+  gpsAgeSeconds?: number | null;
+  scheduledStartIST?: string | null;
+  scheduledEndIST?: string | null;
+  hasTripUpdate?: boolean;
+  tripId?: string | null;
+  routeId?: string | null;
+  serverTimestampMs?: number | null;
+  lifecycleState?: BusLifecycleState;
+  tripCompleted?: boolean;
+  actualDelayMins?: number | null;
   mlPredictedDelayMins?: number;
   congestionLevel?: "Low" | "Moderate" | "High";
   mlConfidence?: number;
@@ -114,11 +133,42 @@ export interface StopSuggestion {
   name: string;
   lat: number;
   lng: number;
+  area?: string | null;
+  routes?: string[];
+  distanceKm?: number | null;
+}
+
+export type ServiceStatusType =
+  | "live"
+  | "transfer_available"
+  | "no_live_bus_now"
+  | "service_ended_today";
+
+export interface ScheduledRouteInfo {
+  routeId?: string | null;
+  routeNumber: string;
+  routeName: string;
+  origin: string;
+  destination: string;
+  stopName?: string | null;
+  serviceStatus: "no_live_bus_now" | "service_ended_today";
+  statusMessage: string;
+  nextBusLabel: string;
+  nextDepartureTime?: string | null;
+  firstBusTime?: string | null;
+  lastBusTime?: string | null;
+  firstBusTomorrow?: string | null;
+  totalDailyTrips: number;
 }
 
 export interface SearchSuggestionsResponse {
   buses: BusTelemetry[];
   stops: StopSuggestion[];
+  liveBuses?: BusTelemetry[];
+  scheduledRoutes?: ScheduledRouteInfo[];
+  serviceStatus?: ServiceStatusType;
+  statusMessage?: string | null;
+  nextBusLabel?: string | null;
 }
 
 export interface HourlyTrendPoint {
@@ -168,4 +218,138 @@ export interface RetrainResult {
   r2: number;
   model_version: string;
   trained_at: string;
+}
+
+export type StopTimelineStatus = "passed" | "current" | "upcoming";
+
+export interface BusStopTimelineItem {
+  id: string;
+  name: string;
+  lat: number;
+  lng: number;
+  sequence: number;
+  status: StopTimelineStatus;
+  distanceKm: number;
+  etaMinutes: number;
+  scheduledTime?: string | null;
+  predictedArrivalTime?: string | null;
+  isRealtimePrediction?: boolean;
+}
+
+export interface BusStopsTimelineResponse {
+  busId: string;
+  routeNumber: string;
+  routeName: string;
+  tripId?: string | null;
+  source: "gtfs_stop_times" | "trip_updates" | "synthesized";
+  status?: "live" | "stopped" | "signal_lost" | "trip_ended";
+  statusMessage?: string | null;
+  gpsAgeSeconds?: number | null;
+  isBusStopped?: boolean;
+  currentStopIndex: number;
+  progressRatio: number;
+  mlPredictedDelayMins: number;
+  stops: BusStopTimelineItem[];
+}
+
+export interface TripPlanBusResult {
+  busId: string;
+  routeNumber: string;
+  routeShortName?: string | null;
+  routeName: string;
+  currentStop?: string | null;
+  originStopName: string;
+  destinationStopName: string;
+  etaToOriginMins: number;
+  estimatedTripMins: number;
+  mlPredictedDelayMins: number;
+  congestionLevel: "Low" | "Moderate" | "High";
+  speedKmh: number;
+  motionState: BusMotionState;
+  severity: BusStatusSeverity;
+  matchSource: "gtfs_sequence" | "corridor_match";
+}
+
+export interface TransferConnection {
+  transferHub: string;
+  transferHubLat: number;
+  transferHubLng: number;
+  leg1: TripPlanBusResult;
+  leg2: TripPlanBusResult;
+  etaToOriginMins: number;
+  transferWaitMins: number;
+  totalTripMins: number;
+  mlPredictedDelayMins: number;
+}
+
+export interface JourneyLeg {
+  legIndex: number;
+  routeId: string;
+  routeNumber: string;
+  routeName: string;
+  busId?: string | null;
+  source: "live" | "scheduled";
+  boardStopId: string;
+  boardStopName: string;
+  boardLat: number;
+  boardLng: number;
+  alightStopId: string;
+  alightStopName: string;
+  alightLat: number;
+  alightLng: number;
+  stopCount: number;
+  boardTimeIST: string;
+  arriveTimeIST: string;
+  waitMins: number;
+  rideMins: number;
+  walkBeforeMins: number;
+  walkAfterMins: number;
+  path: LatLng[];
+  stops: BusStop[];
+}
+
+export interface JourneyOption {
+  id: string;
+  transfers: number;
+  totalMins: number;
+  waitMins: number;
+  rideMins: number;
+  transferWaitMins: number;
+  walkMins: number;
+  summaryLabel: string;
+  legs: JourneyLeg[];
+}
+
+export interface RouteScheduleResponse {
+  routeId: string;
+  routeNumber: string;
+  routeName: string;
+  origin: string;
+  destination: string;
+  stops: BusStop[];
+  path: LatLng[];
+  upcomingDeparturesIST: string[];
+  firstBusTime?: string | null;
+  lastBusTime?: string | null;
+  status: "scheduled";
+}
+
+export interface TripPlanResponse {
+  fromQuery: string;
+  toQuery: string;
+  resolvedFrom?: string | null;
+  resolvedTo?: string | null;
+  wasAutoCorrected?: boolean;
+  originStop?: StopSuggestion | null;
+  destinationStop?: StopSuggestion | null;
+  results: TripPlanBusResult[];
+  directBuses?: TripPlanBusResult[];
+  liveBuses?: TripPlanBusResult[];
+  transferOptions?: TransferConnection[];
+  journeys?: JourneyOption[];
+  suggestedStops?: StopSuggestion[];
+  scheduledRoutes?: ScheduledRouteInfo[];
+  serviceStatus?: ServiceStatusType;
+  statusMessage?: string | null;
+  nextBusLabel?: string | null;
 }

@@ -2,23 +2,107 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ==========================================================================
+   SmartBus Design Tokens
+   Brand: Deep TGSRTC Red (#C62828) | Grid: 8px base | Font: Inter
+   ========================================================================== */
 :root {
+  color-scheme: light;
+
+  /* Surfaces & Text (WCAG AA compliant) */
+  --bg-canvas: #f5f6f8;
+  --bg-surface: #ffffff;
+  --bg-subtle: #eff1f4;
+  --border: #e2e5ea;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+
+  /* TGSRTC Brand Palette */
+  --brand: #c62828;
+  --brand-hover: #ad1f1f;
+  --brand-tint: rgba(198, 40, 40, 0.07);
+
+  /* Semantic Status Colours (AA contrast on white & canvas) */
+  --status-live: #15803d;
+  --status-delay: #b45309;
+  --status-heavy: #c62828;
+
+  /* 8px Spacing Grid */
+  --space-1: 8px;
+  --space-2: 16px;
+  --space-3: 24px;
+  --space-4: 32px;
+
+  /* Radii */
+  --radius-card: 12px;
+  --radius-chip: 8px;
+  --radius-pill: 999px;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 3px rgba(17, 24, 39, 0.08);
+  --shadow-md: 0 4px 12px rgba(17, 24, 39, 0.12);
+}
+
+.dark {
   color-scheme: dark;
+
+  /* Dark Surfaces & Text (#1a1d21 map canvas aligned) */
+  --bg-canvas: #14171a;
+  --bg-surface: #1a1d21;
+  --bg-subtle: #24282e;
+  --border: rgba(255, 255, 255, 0.1);
+  --text-primary: #f3f4f6;
+  --text-secondary: #9ca3af;
+
+  /* TGSRTC Brand Palette */
+  --brand: #c62828;
+  --brand-hover: #d32f2f;
+  --brand-tint: rgba(198, 40, 40, 0.14);
+
+  /* Semantic Status Colours (AA contrast on dark surfaces) */
+  --status-live: #4ade80;
+  --status-delay: #fbbf24;
+  --status-heavy: #f87171;
+
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.44);
 }
 
 html,
 body {
-  background-color: #121212;
-  color: #ffffff;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
   font-family: var(--font-inter), Inter, -apple-system, BlinkMacSystemFont, sans-serif;
   overscroll-behavior: none;
 }
 
-/* Hide scrollbars cleanly for horizontal bus cards */
-.no-scrollbar::-webkit-scrollbar {
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Hide scrollbars cleanly for horizontal filter chips */
+.no-scrollbar::-webkit-scrollbar,
+.scrollbar-none::-webkit-scrollbar {
   display: none;
 }
-.no-scrollbar {
+.no-scrollbar,
+.scrollbar-none {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+/* Thin subtle vertical scrollbar for desktop side panels */
+.thin-scrollbar::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.thin-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.thin-scrollbar::-webkit-scrollbar-thumb {
+  background-color: rgba(107, 114, 128, 0.35);
+  border-radius: 9999px;
+}
+.thin-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(107, 114, 128, 0.55);
 }

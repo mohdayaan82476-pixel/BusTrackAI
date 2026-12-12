@@ -15,8 +15,8 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.config import settings
-from app.database import SessionLocal, init_db
-from app.models import GtfsRoute, GtfsStop, GtfsTrip
+from app.database import SessionLocal, engine, init_db
+from app.models import GtfsRoute, GtfsStop, GtfsStopTime, GtfsTrip
 
 
 def _parse_origin_destination(long_name: str) -> tuple[str, str]:
@@ -35,7 +35,7 @@ def _parse_origin_destination(long_name: str) -> tuple[str, str]:
 def load_gtfs_from_zip(zip_bytes: bytes) -> dict[str, int]:
     """Parse GTFS zip bytes and upsert routes, stops, and trips into SQLite."""
     init_db()
-    counts = {"routes": 0, "stops": 0, "trips": 0}
+    counts = {"routes": 0, "stops": 0, "trips": 0, "stop_times": 0}
 
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf, SessionLocal() as db:
         if "routes.txt" in zf.namelist():
@@ -116,6 +116,47 @@ def load_gtfs_from_zip(zip_bytes: bytes) -> dict[str, int]:
 
         db.commit()
 
+        if "stop_times.txt" in zf.namelist():
+            db.query(GtfsStopTime).delete()
+            db.commit()
+            reader = csv.DictReader(
+                io.TextIOWrapper(zf.open("stop_times.txt"), encoding="utf-8-sig")
+            )
+            raw_conn = engine.raw_connection()
+            try:
+                cur = raw_conn.cursor()
+                batch_st: list[tuple[str, str, int, str | None, str | None]] = []
+                total_st = 0
+                for row in reader:
+                    tid = (row.get("trip_id") or "").strip()
+                    sid = (row.get("stop_id") or "").strip()
+                    if not tid or not sid:
+                        continue
+                    try:
+                        seq = int(row.get("stop_sequence") or 0)
+                    except ValueError:
+                        continue
+                    arr = (row.get("arrival_time") or "").strip()[:16] or None
+                    dep = (row.get("departure_time") or "").strip()[:16] or None
+                    batch_st.append((tid[:64], sid[:64], seq, arr, dep))
+                    if len(batch_st) >= 25000:
+                        cur.executemany(
+                            "INSERT INTO stop_times (trip_id, stop_id, stop_sequence, arrival_time, departure_time) VALUES (?, ?, ?, ?, ?)",
+                            batch_st,
+                        )
+                        total_st += len(batch_st)
+                        batch_st.clear()
+                if batch_st:
+                    cur.executemany(
+                        "INSERT INTO stop_times (trip_id, stop_id, stop_sequence, arrival_time, departure_time) VALUES (?, ?, ?, ?, ?)",
+                        batch_st,
+                    )
+                    total_st += len(batch_st)
+                raw_conn.commit()
+                counts["stop_times"] = total_st
+            finally:
+                raw_conn.close()
+
     return counts
 
 
@@ -131,7 +172,8 @@ def main() -> None:
         counts = load_gtfs_from_zip(resp.content)
     print(
         f"Loaded GTFS into SQLite: {counts['routes']} routes, "
-        f"{counts['stops']} stops, {counts['trips']} trips."
+        f"{counts['stops']} stops, {counts['trips']} trips, "
+        f"{counts['stop_times']} stop_times."
     )
 
 

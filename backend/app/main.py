@@ -7,6 +7,7 @@ from app.api.routes import router as api_router
 from app.api.ws import ws_router
 from app.config import settings
 from app.database import init_db
+from app.services.gtfs_graph_planner import gtfs_graph_planner
 from app.services.live_poller import live_poller
 from app.services.ml_predictor import ml_predictor
 
@@ -15,9 +16,10 @@ logging.basicConfig(level=logging.INFO)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize SQLite tables, load ML model, and run the background GTFS-RT poller."""
+    """Initialize SQLite tables, load ML model + GTFS graph, and run GTFS-RT poller."""
     init_db()
     ml_predictor.ensure_loaded()
+    gtfs_graph_planner.load_from_sqlite()
     await live_poller.start()
     try:
         yield

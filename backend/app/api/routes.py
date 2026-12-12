@@ -8,22 +8,34 @@ from app.ml.train_delay_model import IST_OFFSET, is_ist_peak_hour
 from app.models import BusReport, GtfsRoute, GtfsStop, VehicleLog
 from app.schemas import (
     AnalyticsOverviewOut,
+    BusStopsTimelineOut,
     BusTelemetryOut,
     CrowdReportCreate,
     CrowdReportOut,
     FastCorridorOut,
+    FeedAuditOut,
     HealthOut,
     HourlyTrendPoint,
     RetrainOut,
     RouteCongestionOut,
     RouteGeometryOut,
+    RouteScheduleOut,
     SearchResultsOut,
+    ServiceType,
     StopSearchOut,
+    TripPlanOut,
     VoiceQueryRequest,
     VoiceQueryResponse,
 )
+from app.services.gtfs_graph_planner import gtfs_graph_planner
 from app.services.ml_predictor import ml_predictor
 from app.services.routing_service import get_road_geometry
+from app.services.transit_planner import (
+    get_bus_stops_timeline,
+    plan_a_to_b_trip,
+    search_hyderabad_stops,
+    search_transit_with_schedule,
+)
 from app.services.live_poller import (
     HYD_DEFAULT_LAT,
     HYD_DEFAULT_LON,
@@ -69,73 +81,104 @@ def get_health(db: Session = Depends(get_db)) -> HealthOut:
     )
 
 
+@router.get("/debug/feed-audit", response_model=FeedAuditOut)
+def get_feed_audit() -> FeedAuditOut:
+    """Return strict 4-stage GTFS-RT verification breakdown & verified live vehicle sample."""
+    return live_poller.get_feed_audit()
+
+
 @router.get("/buses/nearby", response_model=list[BusTelemetryOut])
 def get_nearby_buses(
     lat: float = Query(default=HYD_DEFAULT_LAT),
     lon: float = Query(default=HYD_DEFAULT_LON),
     radius_km: float = Query(default=8.0, ge=0.5, le=50.0),
     limit: int = Query(default=20, ge=1, le=50),
+    service_type: ServiceType | None = Query(default=None),
 ) -> list[BusTelemetryOut]:
-    """Return nearby live Hyderabad buses sorted by ETA."""
+    """Return nearby live Hyderabad buses sorted by ETA (city-wide when service_type=pushpak)."""
     return live_poller.get_nearby_buses(
-        lat=lat, lon=lon, radius_km=radius_km, limit=limit
+        lat=lat,
+        lon=lon,
+        radius_km=radius_km,
+        limit=limit,
+        service_type=service_type,
     )
 
 
+@router.get("/buses/search", response_model=SearchResultsOut)
 @router.get("/search", response_model=SearchResultsOut)
 def search_transit(
     q: str = Query(..., min_length=1, max_length=100),
-    limit: int = Query(default=6, ge=1, le=15),
+    limit: int = Query(default=8, ge=1, le=20),
     db: Session = Depends(get_db),
 ) -> SearchResultsOut:
-    """Search live Hyderabad buses and GTFS stops for search bar suggestions."""
-    needle = q.strip().lower()
+    """Normalized city-wide search across live TGSRTC buses + IST scheduled fallback."""
     active_buses = live_poller.get_active_buses()
-
-    matched_buses: list[BusTelemetryOut] = []
-    for bus in active_buses:
-        if (
-            needle in bus.routeNumber.lower()
-            or needle in bus.routeName.lower()
-            or needle in bus.origin.lower()
-            or needle in bus.destination.lower()
-            or needle in bus.nextStop.lower()
-            or any(needle in s.name.lower() for s in bus.stops)
-        ):
-            matched_buses.append(bus)
-            if len(matched_buses) >= limit:
-                break
-
-    stop_rows = (
-        db.query(GtfsStop)
-        .filter(
-            GtfsStop.lat.between(HYD_MIN_LAT, HYD_MAX_LAT),
-            GtfsStop.lon.between(HYD_MIN_LON, HYD_MAX_LON),
-            GtfsStop.stop_name.ilike(f"%{q.strip()}%"),
-        )
-        .limit(limit * 3)
-        .all()
+    return search_transit_with_schedule(
+        query=q,
+        buses=active_buses,
+        db=db,
+        limit=limit,
+        enrich_fn=live_poller._enrich_with_ml,
     )
 
-    seen_names: set[str] = set()
-    matched_stops: list[StopSearchOut] = []
-    for row in stop_rows:
-        norm = row.stop_name.strip().lower()
-        if norm in seen_names:
-            continue
-        seen_names.add(norm)
-        matched_stops.append(
-            StopSearchOut(
-                id=row.stop_id,
-                name=row.stop_name,
-                lat=row.lat,
-                lng=row.lon,
-            )
-        )
-        if len(matched_stops) >= limit:
-            break
 
-    return SearchResultsOut(buses=matched_buses, stops=matched_stops)
+@router.get("/stops/nearby", response_model=list[StopSearchOut])
+def get_nearby_stops(
+    lat: float = Query(default=HYD_DEFAULT_LAT),
+    lon: float = Query(default=HYD_DEFAULT_LON),
+    radius_m: float = Query(default=500.0, ge=50.0, le=3000.0),
+    limit: int = Query(default=6, ge=1, le=20),
+) -> list[StopSearchOut]:
+    """Return nearest real GTFS stops within walking distance (default 500m) with serving routes."""
+    if not gtfs_graph_planner.is_loaded:
+        gtfs_graph_planner.load_from_sqlite()
+    return gtfs_graph_planner.find_stops_near(lat=lat, lon=lon, max_meters=radius_m, limit=limit)
+
+
+@router.get("/stops/search", response_model=list[StopSearchOut])
+def search_stops(
+    q: str = Query(..., min_length=1, max_length=100),
+    limit: int = Query(default=8, ge=1, le=20),
+    lat: float | None = Query(default=None),
+    lon: float | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> list[StopSearchOut]:
+    """Return top matching real Hyderabad GTFS stops with area and serving routes."""
+    return search_hyderabad_stops(query=q, db=db, limit=limit, lat=lat, lon=lon)
+
+
+@router.get("/routes/{route_id:path}/schedule", response_model=RouteScheduleOut)
+def get_route_schedule_endpoint(route_id: str) -> RouteScheduleOut:
+    """Return full ordered GTFS stops, path coordinates, and upcoming IST departures."""
+    if not gtfs_graph_planner.is_loaded:
+        gtfs_graph_planner.load_from_sqlite()
+    sched = gtfs_graph_planner.get_route_schedule(route_id)
+    if not sched:
+        raise HTTPException(status_code=404, detail=f"Route '{route_id}' not found")
+    return sched
+
+
+@router.get("/plan", response_model=TripPlanOut)
+def plan_trip(
+    from_stop: str = Query(..., alias="from", min_length=1, max_length=120),
+    to_stop: str = Query(..., alias="to", min_length=1, max_length=120),
+    from_lat: float | None = Query(default=None),
+    from_lon: float | None = Query(default=None),
+    limit: int = Query(default=12, ge=1, le=30),
+    db: Session = Depends(get_db),
+) -> TripPlanOut:
+    """Plan A -> B transit trips (direct, 1-transfer, 2-transfer) using cached GTFS graph."""
+    buses = live_poller.get_active_buses()
+    return plan_a_to_b_trip(
+        from_query=from_stop,
+        to_query=to_stop,
+        buses=buses,
+        db=db,
+        limit=limit,
+        from_lat=from_lat,
+        from_lon=from_lon,
+    )
 
 
 @router.get("/route/geometry", response_model=RouteGeometryOut)
@@ -152,7 +195,79 @@ async def route_geometry(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/buses/{bus_id}", response_model=BusTelemetryOut)
+@router.get("/buses/{bus_id:path}/stops", response_model=BusStopsTimelineOut)
+def get_bus_stops(bus_id: str, db: Session = Depends(get_db)) -> BusStopsTimelineOut:
+    """Return ordered stop timeline & real-time ETAs, preserving stops on signal_lost / ended."""
+    bus = live_poller.get_bus(bus_id)
+    if bus:
+        realtime_preds = live_poller.get_realtime_stop_predictions(bus.tripId)
+        return get_bus_stops_timeline(
+            bus=bus,
+            db=db,
+            realtime_stop_times=realtime_preds,
+        )
+
+    last_known = live_poller.get_last_known_bus(bus_id)
+    if last_known:
+        ended_bus = last_known.model_copy(
+            update={"lifecycleState": "trip_ended", "tripCompleted": True}
+        )
+        return get_bus_stops_timeline(bus=ended_bus, db=db, realtime_stop_times={})
+
+    if not gtfs_graph_planner.is_loaded:
+        gtfs_graph_planner.load_from_sqlite()
+    sched = gtfs_graph_planner.get_route_schedule(bus_id)
+    if sched and sched.stops:
+        return BusStopsTimelineOut(
+            busId=bus_id,
+            routeNumber=sched.routeNumber,
+            routeName=sched.routeName,
+            tripId=None,
+            source="gtfs_stop_times",
+            status="trip_ended",
+            statusMessage=(
+                f"Trip ended at {sched.lastBusTime}"
+                if sched.lastBusTime
+                else "Trip completed"
+            ),
+            gpsAgeSeconds=None,
+            isBusStopped=False,
+            currentStopIndex=max(0, len(sched.stops) - 1),
+            progressRatio=float(max(0, len(sched.stops) - 1)),
+            mlPredictedDelayMins=0.0,
+            stops=[
+                {
+                    "id": s.id,
+                    "name": s.name,
+                    "lat": s.lat,
+                    "lng": s.lng,
+                    "sequence": idx + 1,
+                    "status": "passed",
+                    "distanceKm": 0.0,
+                    "etaMinutes": 0,
+                }
+                for idx, s in enumerate(sched.stops)
+            ],
+        )
+
+    return BusStopsTimelineOut(
+        busId=bus_id,
+        routeNumber=bus_id,
+        routeName=f"TGSRTC {bus_id}",
+        tripId=None,
+        source="synthesized",
+        status="trip_ended",
+        statusMessage="Stop list unavailable",
+        gpsAgeSeconds=None,
+        isBusStopped=False,
+        currentStopIndex=0,
+        progressRatio=0.0,
+        mlPredictedDelayMins=0.0,
+        stops=[],
+    )
+
+
+@router.get("/buses/{bus_id:path}", response_model=BusTelemetryOut)
 def get_bus_details(bus_id: str) -> BusTelemetryOut:
     """Return full live telemetry, next stop, ETA, delay status, and route path."""
     bus = live_poller.get_bus(bus_id)

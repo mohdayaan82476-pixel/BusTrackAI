@@ -9,6 +9,7 @@
     "lint": "next lint"
   },
   "dependencies": {
+    "@googlemaps/markerclusterer": "^2.6.2",
     "@vis.gl/react-google-maps": "^1.10.2",
     "framer-motion": "^12.4.7",
     "lucide-react": "^0.475.0",

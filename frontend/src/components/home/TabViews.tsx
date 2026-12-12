@@ -3,218 +3,255 @@
 import React, { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  ArrowRight,
-  BarChart3,
-  Bus,
+  AlertTriangle,
+  Bell,
+  ChevronRight,
   Clock,
-  Search,
-  Star,
-  Volume2,
-  Radio,
+  Heart,
   MapPin,
+  Moon,
+  Radio,
+  Route,
+  Search,
+  Sun,
+  Volume2,
 } from "lucide-react";
 import { useTransit } from "@/context/TransitContext";
-import { getRouteSummaries } from "@/lib/mockTransitData";
-import { BusStatusSeverity, VoiceLanguage } from "@/types/transit";
+import {
+  formatRouteTitle,
+  formatStopName,
+} from "@/lib/formatTransit";
+import { BusCard } from "@/components/home/BusCard";
+import { TripPlannerPanel } from "@/components/planner/TripPlannerPanel";
+import { BusTelemetry, VoiceLanguage } from "@/types/transit";
 
-const STATUS_BADGE: Record<BusStatusSeverity, string> = {
-  on_time: "bg-[#10B981]/15 text-[#10B981]",
-  minor_delay: "bg-[#F59E0B]/15 text-[#F59E0B]",
-  heavy_delay: "bg-[#EF4444]/15 text-[#EF4444]",
-};
+function getSeverityBadge(bus: BusTelemetry) {
+  const delay = Math.max(0, Math.round(bus.delayMinutes || 0));
+  if (delay >= 6) {
+    return {
+      text: "text-heavy",
+      bg: "bg-subtle border-line",
+      label: `Delayed ${delay} min`,
+    };
+  }
+  if (delay >= 1) {
+    return {
+      text: "text-delay",
+      bg: "bg-subtle border-line",
+      label: `${delay} min late`,
+    };
+  }
+  return {
+    text: "text-live",
+    bg: "bg-subtle border-line",
+    label: "On time",
+  };
+}
 
 export function RoutesTabView() {
   const router = useRouter();
-  const { buses, favorites, toggleFavorite } = useTransit();
-  const [filter, setFilter] = useState("");
+  const { buses, setSelectedBusId, pinBus } = useTransit();
+  const [filterQuery, setFilterQuery] = useState("");
+  const [routesMode, setRoutesMode] = useState<"planner" | "corridors">(
+    "planner"
+  );
 
-  const summaries = useMemo(() => {
-    const all = getRouteSummaries(buses);
-    const q = filter.trim().toLowerCase();
-    if (!q) return all;
-    return all.filter(
-      (r) =>
-        r.routeNumber.toLowerCase().includes(q) ||
-        r.title.toLowerCase().includes(q) ||
-        r.majorStops.some((s) => s.toLowerCase().includes(q))
+  const filtered = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    if (!q) return buses;
+    return buses.filter(
+      (bus) =>
+        bus.routeNumber.toLowerCase().includes(q) ||
+        bus.corridor.toLowerCase().includes(q) ||
+        bus.routeName.toLowerCase().includes(q) ||
+        bus.origin.toLowerCase().includes(q) ||
+        bus.destination.toLowerCase().includes(q)
     );
-  }, [buses, filter]);
+  }, [buses, filterQuery]);
 
   return (
-    <div className="flex flex-1 flex-col overflow-y-auto bg-[#121212] px-4 pt-16 pb-6">
-      <div className="flex items-center justify-between">
+    <div className="thin-scrollbar flex-1 overflow-y-auto px-4 py-4">
+      <div className="mb-4 flex items-center justify-between gap-2">
         <div>
-          <h1 className="text-lg font-bold text-white">TGSRTC Live Routes</h1>
-          <p className="mt-0.5 text-xs text-[#A1A1AA]">
-            Hyderabad corridors with real-time ETA telemetry
+          <h2 className="text-[16px] font-bold text-ink">
+            Routes &amp; Planner
+          </h2>
+          <p className="text-[12px] text-muted">
+            Plan A → B journeys or browse active routes
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => router.push("/analytics")}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-[#10B981] hover:bg-emerald-500/20"
-        >
-          <BarChart3 className="h-3.5 w-3.5" />
-          <span>Analytics</span>
-        </button>
+        <div className="inline-flex rounded-card border border-line bg-subtle p-1">
+          <button
+            type="button"
+            onClick={() => setRoutesMode("planner")}
+            className={`min-h-[36px] rounded-lg px-2.5 text-[12px] font-semibold transition-colors ${
+              routesMode === "planner"
+                ? "bg-brand text-white shadow-card"
+                : "text-muted hover:text-ink"
+            }`}
+          >
+            A → B Plan
+          </button>
+          <button
+            type="button"
+            onClick={() => setRoutesMode("corridors")}
+            className={`min-h-[36px] rounded-lg px-2.5 text-[12px] font-semibold transition-colors ${
+              routesMode === "corridors"
+                ? "bg-brand text-white shadow-card"
+                : "text-muted hover:text-ink"
+            }`}
+          >
+            Live ({buses.length})
+          </button>
+        </div>
       </div>
 
-      <div className="mt-4 flex items-center gap-2 rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] px-3 py-2.5">
-        <Search className="h-4 w-4 text-[#A1A1AA]" />
-        <input
-          type="text"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          placeholder="Search route number or stop (e.g. 5A, KPHB)..."
-          className="w-full bg-transparent text-sm text-white placeholder:text-[#A1A1AA] focus:outline-none"
-        />
-      </div>
+      {routesMode === "planner" ? (
+        <TripPlannerPanel />
+      ) : (
+        <>
+          <div className="relative mb-4 flex min-h-[48px] items-center rounded-card border border-line bg-surface px-3 shadow-card">
+            <Search className="mr-2.5 h-4 w-4 text-muted" />
+            <input
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              placeholder="Filter route number or corridor (e.g. 218, LB Nagar)"
+              className="w-full bg-transparent text-[14px] text-ink placeholder:text-muted focus:outline-none"
+            />
+          </div>
 
-      <div className="mt-4 space-y-3">
-        {summaries.map((route) => {
-          const isFav = favorites.includes(route.busId);
-          return (
-            <div
-              key={route.routeNumber}
-              className="rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] p-3.5"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <span className="inline-flex items-center gap-1 rounded-lg bg-[#10B981] px-2.5 py-1 text-xs font-bold text-[#09090B]">
-                    <Bus className="h-3.5 w-3.5" />
-                    {route.routeNumber}
-                  </span>
-                  <div>
-                    <p className="text-sm font-semibold text-white">
-                      {route.title}
-                    </p>
-                    <p className="text-[11px] text-[#A1A1AA]">
-                      {route.corridor} • Every {route.frequencyMins} mins
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => toggleFavorite(route.busId)}
-                  aria-label={`Toggle favorite ${route.routeNumber}`}
-                  className="rounded-lg p-1.5 text-[#A1A1AA] hover:bg-[#2C2C2E]"
-                >
-                  <Star
-                    className={`h-4 w-4 ${
-                      isFav ? "fill-[#F59E0B] text-[#F59E0B]" : ""
-                    }`}
-                  />
-                </button>
-              </div>
-
-              <div className="mt-3 flex items-center justify-between border-t border-[#2C2C2E] pt-2.5">
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
-                      STATUS_BADGE[route.severity]
-                    }`}
-                  >
-                    {route.statusLabel}
-                  </span>
-                  <span className="flex items-center gap-1 text-xs text-[#A1A1AA]">
-                    <Clock className="h-3.5 w-3.5" />
-                    Next in {route.nextEtaMinutes} min
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    router.push(`/bus/${encodeURIComponent(route.busId)}`)
-                  }
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#10B981] hover:underline"
-                >
-                  <span>Track</span>
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
-              </div>
+          {filtered.length === 0 ? (
+            <div className="rounded-card border border-line bg-surface p-5 text-center">
+              <Route className="mx-auto mb-2 h-5 w-5 text-muted" />
+              <p className="text-[14px] font-semibold text-ink">
+                No matching active routes
+              </p>
+              <p className="mt-1 text-[12px] text-muted">
+                Try another route number or switch to A → B Plan.
+              </p>
             </div>
-          );
-        })}
-      </div>
+          ) : (
+            <div className="space-y-2">
+              {filtered.map((bus) => {
+                const routeLabel =
+                  (bus.routeNumber || bus.routeName || bus.id || "BUS").trim() ||
+                  "BUS";
+                const { title } = formatRouteTitle(
+                  bus.routeName,
+                  bus.origin,
+                  bus.destination
+                );
+                const badge = getSeverityBadge(bus);
+
+                return (
+                  <button
+                    key={bus.id}
+                    type="button"
+                    onClick={() => {
+                      pinBus(bus);
+                      setSelectedBusId(bus.id);
+                      router.push(`/bus/${encodeURIComponent(bus.id)}`);
+                    }}
+                    className="flex min-h-[80px] w-full flex-col gap-2 rounded-card border border-line bg-surface p-3 text-left shadow-card transition-colors hover:bg-subtle/60"
+                  >
+                    <div className="flex w-full items-start justify-between gap-2.5">
+                      <div className="flex min-w-0 items-start gap-2.5">
+                        <span className="flex h-8 w-[56px] shrink-0 items-center justify-center rounded-chip bg-brand px-1.5 text-[14px] font-bold text-white tabular-nums">
+                          <span className="truncate">{routeLabel}</span>
+                        </span>
+                        <div className="min-w-0">
+                          <div className="max-h-[38px] overflow-hidden break-words text-[14px] font-semibold leading-[19px] text-ink">
+                            {title}
+                          </div>
+                          <div className="truncate text-[12px] text-muted">
+                            {formatStopName(bus.corridor)}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded-pill border px-2 py-0.5 text-[11px] font-semibold ${badge.bg} ${badge.text}`}
+                      >
+                        {badge.label}
+                      </span>
+                    </div>
+
+                    <div className="flex w-full items-center justify-between text-[12px] text-muted tabular-nums">
+                      <span className="inline-flex items-center gap-1 truncate">
+                        <MapPin className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">
+                          Next: {formatStopName(bus.nextStop)}
+                        </span>
+                      </span>
+                      <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-ink">
+                        <Clock className="h-3.5 w-3.5 text-muted" />
+                        <span>{Math.max(1, Math.round(bus.etaMinutes))} min</span>
+                        <ChevronRight className="h-3.5 w-3.5 text-muted" />
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }
 
 export function FavoritesTabView() {
   const router = useRouter();
-  const { buses, favorites, toggleFavorite } = useTransit();
+  const { buses, favorites, toggleFavorite, setSelectedBusId, pinBus } =
+    useTransit();
 
-  const favBuses = buses.filter((b) => favorites.includes(b.id));
+  const favoriteBuses = useMemo(
+    () => buses.filter((b) => favorites.includes(b.id)),
+    [buses, favorites]
+  );
 
   return (
-    <div className="flex flex-1 flex-col overflow-y-auto bg-[#121212] px-4 pt-16 pb-6">
-      <h1 className="text-lg font-bold text-white">Favorite Buses</h1>
-      <p className="mt-0.5 text-xs text-[#A1A1AA]">
-        Quick access to your daily Hyderabad commute routes
-      </p>
+    <div className="thin-scrollbar flex-1 overflow-y-auto px-4 py-4">
+      <div className="mb-3">
+        <h2 className="text-[16px] font-bold text-ink">Saved Routes</h2>
+        <p className="text-[12px] text-muted">
+          Quick access to your daily TGSRTC buses
+        </p>
+      </div>
 
-      {favBuses.length === 0 ? (
-        <div className="mt-10 flex flex-col items-center justify-center rounded-2xl border border-[#2C2C2E] bg-[#1C1C1E] p-8 text-center">
-          <Star className="mb-3 h-8 w-8 text-[#A1A1AA]" />
-          <p className="text-sm font-semibold text-white">
-            No favorites saved yet
+      {favoriteBuses.length === 0 ? (
+        <div className="rounded-card border border-line bg-surface p-6 text-center shadow-card">
+          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-subtle text-muted">
+            <Heart className="h-5 w-5" />
+          </div>
+          <p className="text-[14px] font-semibold text-ink">
+            No saved buses right now
           </p>
-          <p className="mt-1 text-xs text-[#A1A1AA]">
-            Star any route in the Routes tab to pin it here.
+          <p className="mt-1 text-[12px] text-muted">
+            Open any live bus and tap the heart icon to save it here for
+            one-tap tracking.
           </p>
         </div>
       ) : (
-        <div className="mt-4 space-y-3">
-          {favBuses.map((bus) => (
-            <div
-              key={bus.id}
-              onClick={() => router.push(`/bus/${encodeURIComponent(bus.id)}`)}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
+        <div className="space-y-2">
+          {favoriteBuses.map((bus) => (
+            <div key={bus.id} className="relative">
+              <BusCard
+                bus={bus}
+                onClick={() => {
+                  pinBus(bus);
+                  setSelectedBusId(bus.id);
                   router.push(`/bus/${encodeURIComponent(bus.id)}`);
-                }
-              }}
-              className="cursor-pointer rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] p-4 transition-colors hover:border-[#3F3F46]"
-            >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <span className="rounded-lg bg-[#10B981] px-2.5 py-1 text-xs font-bold text-[#09090B]">
-                    {bus.routeNumber}
-                  </span>
-                  <div>
-                    <p className="text-sm font-semibold text-white">
-                      {bus.routeName}
-                    </p>
-                    <p className="text-xs text-[#A1A1AA]">
-                      Next stop: {bus.nextStop}
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleFavorite(bus.id);
-                  }}
-                  aria-label={`Remove ${bus.routeNumber} from favorites`}
-                  className="rounded-lg p-1.5 hover:bg-[#2C2C2E]"
-                >
-                  <Star className="h-4 w-4 fill-[#F59E0B] text-[#F59E0B]" />
-                </button>
-              </div>
-
-              <div className="mt-3 flex items-center justify-between text-xs">
-                <span className="text-[#10B981] font-semibold">
-                  Arriving in {bus.etaMinutes} mins ({bus.distanceKm} km)
-                </span>
-                <span className="text-[#A1A1AA]">{bus.speedKmh} km/h</span>
-              </div>
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => toggleFavorite(bus.id)}
+                title="Remove from saved"
+                aria-label={`Remove route ${bus.routeNumber} from saved`}
+                className="absolute right-3 top-2.5 flex h-9 w-9 items-center justify-center rounded-full bg-subtle text-brand transition-colors hover:bg-brand-tint"
+              >
+                <Heart className="h-4 w-4 fill-current" />
+              </button>
             </div>
           ))}
         </div>
@@ -223,139 +260,226 @@ export function FavoritesTabView() {
   );
 }
 
-export function SettingsTabView() {
-  const { settings, updateSettings } = useTransit();
+interface SettingsTabViewProps {
+  onOpenNotifications?: () => void;
+  onOpenReport?: () => void;
+}
+
+export function SettingsTabView({
+  onOpenNotifications,
+  onOpenReport,
+}: SettingsTabViewProps = {}) {
+  const {
+    settings,
+    updateSettings,
+    theme,
+    setTheme,
+    reports,
+    notifiedBusIds,
+  } = useTransit();
+
+  const alertCount = reports.length + notifiedBusIds.length;
 
   return (
-    <div className="flex flex-1 flex-col overflow-y-auto bg-[#121212] px-4 pt-16 pb-6">
-      <h1 className="text-lg font-bold text-white">Transit Preferences</h1>
-      <p className="mt-0.5 text-xs text-[#A1A1AA]">
-        Customize live telemetry, alerts, and voice assistant
-      </p>
+    <div className="thin-scrollbar flex-1 overflow-y-auto px-4 py-4">
+      <div className="mb-4">
+        <h2 className="text-[16px] font-bold text-ink">
+          Profile &amp; Settings
+        </h2>
+        <p className="text-[12px] text-muted">
+          Theme, alerts, voice language, and live telemetry
+        </p>
+      </div>
 
-      <div className="mt-4 space-y-3">
-        {/* Live simulation toggle */}
-        <div className="flex items-center justify-between rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] p-4">
+      <div className="space-y-2.5">
+        {/* Notifications & Alerts (moved out of top header) */}
+        {onOpenNotifications && (
+          <button
+            type="button"
+            onClick={onOpenNotifications}
+            className="flex min-h-[60px] w-full items-center justify-between gap-3 rounded-card border border-line bg-surface p-3.5 text-left shadow-card transition-colors hover:bg-subtle/60"
+          >
+            <div className="flex items-center gap-3">
+              <Bell className="h-5 w-5 text-brand" />
+              <div>
+                <div className="text-[14px] font-semibold text-ink">
+                  Notifications &amp; Bus Alerts
+                </div>
+                <div className="text-[12px] text-muted">
+                  5-min arrival alerts and crowd reports
+                </div>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {alertCount > 0 && (
+                <span className="inline-flex h-6 min-w-[24px] items-center justify-center rounded-pill bg-brand px-2 text-[11px] font-bold text-white tabular-nums">
+                  {alertCount}
+                </span>
+              )}
+              <ChevronRight className="h-4 w-4 text-muted" />
+            </div>
+          </button>
+        )}
+
+        {/* Report Issue (moved out of crowded map overlay) */}
+        {onOpenReport && (
+          <button
+            type="button"
+            onClick={onOpenReport}
+            className="flex min-h-[60px] w-full items-center justify-between gap-3 rounded-card border border-line bg-surface p-3.5 text-left shadow-card transition-colors hover:bg-subtle/60"
+          >
+            <div className="flex items-center gap-3">
+              <AlertTriangle className="h-5 w-5 text-delay" />
+              <div>
+                <div className="text-[14px] font-semibold text-ink">
+                  Report Bus Issue
+                </div>
+                <div className="text-[12px] text-muted">
+                  Share crowding, delay, or breakdown updates
+                </div>
+              </div>
+            </div>
+            <ChevronRight className="h-4 w-4 text-muted" />
+          </button>
+        )}
+
+        {/* Appearance / Theme */}
+        <div className="flex min-h-[64px] items-center justify-between gap-3 rounded-card border border-line bg-surface p-3.5 shadow-card">
           <div className="flex items-center gap-3">
-            <Radio className="h-5 w-5 text-[#10B981]" />
+            {theme === "dark" ? (
+              <Moon className="h-5 w-5 text-brand" />
+            ) : (
+              <Sun className="h-5 w-5 text-brand" />
+            )}
             <div>
-              <p className="text-sm font-semibold text-white">
-                Live GPS Polling (3s)
-              </p>
-              <p className="text-xs text-[#A1A1AA]">
-                Stream real-time Hyderabad bus positions
-              </p>
+              <div className="text-[14px] font-semibold text-ink">Appearance</div>
+              <div className="text-[12px] text-muted">
+                Light and Dark map theme
+              </div>
+            </div>
+          </div>
+          <div className="inline-flex rounded-card border border-line bg-subtle p-1">
+            <button
+              type="button"
+              onClick={() => setTheme("light")}
+              className={`min-h-[36px] rounded-lg px-3 text-[12px] font-semibold transition-colors ${
+                theme === "light"
+                  ? "bg-surface text-ink shadow-card"
+                  : "text-muted hover:text-ink"
+              }`}
+            >
+              Light
+            </button>
+            <button
+              type="button"
+              onClick={() => setTheme("dark")}
+              className={`min-h-[36px] rounded-lg px-3 text-[12px] font-semibold transition-colors ${
+                theme === "dark"
+                  ? "bg-surface text-ink shadow-card"
+                  : "text-muted hover:text-ink"
+              }`}
+            >
+              Dark
+            </button>
+          </div>
+        </div>
+
+        {/* Live Telemetry */}
+        <div className="flex min-h-[64px] items-center justify-between gap-3 rounded-card border border-line bg-surface p-3.5 shadow-card">
+          <div className="flex items-center gap-3">
+            <Radio className="h-5 w-5 text-live" />
+            <div>
+              <div className="text-[14px] font-semibold text-ink">
+                Live GPS Updates
+              </div>
+              <div className="text-[12px] text-muted">
+                Stream real-time TGSRTC positions every 3 seconds
+              </div>
             </div>
           </div>
           <button
             type="button"
+            role="switch"
+            aria-checked={settings.liveUpdatesEnabled}
+            aria-label="Toggle live GPS updates"
             onClick={() =>
               updateSettings({
                 liveUpdatesEnabled: !settings.liveUpdatesEnabled,
               })
             }
-            className={`h-6 w-11 rounded-full p-0.5 transition-colors ${
-              settings.liveUpdatesEnabled ? "bg-[#10B981]" : "bg-[#2C2C2E]"
+            className={`relative h-7 w-12 shrink-0 rounded-full transition-colors ${
+              settings.liveUpdatesEnabled
+                ? "bg-brand"
+                : "border border-line bg-subtle"
             }`}
           >
             <span
-              className={`block h-5 w-5 rounded-full bg-white transition-transform ${
-                settings.liveUpdatesEnabled ? "translate-x-5" : "translate-x-0"
+              className={`block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                settings.liveUpdatesEnabled ? "translate-x-6" : "translate-x-1"
               }`}
             />
           </button>
         </div>
 
-        {/* Voice audio response */}
-        <div className="flex items-center justify-between rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] p-4">
+        {/* Spoken Voice Reply */}
+        <div className="flex min-h-[64px] items-center justify-between gap-3 rounded-card border border-line bg-surface p-3.5 shadow-card">
           <div className="flex items-center gap-3">
-            <Volume2 className="h-5 w-5 text-[#10B981]" />
+            <Volume2 className="h-5 w-5 text-brand" />
             <div>
-              <p className="text-sm font-semibold text-white">
+              <div className="text-[14px] font-semibold text-ink">
                 Spoken Voice Replies
-              </p>
-              <p className="text-xs text-[#A1A1AA]">
-                Speak ETA answers aloud via Web Speech
-              </p>
+              </div>
+              <div className="text-[12px] text-muted">
+                Read ETA answers aloud during voice search
+              </div>
             </div>
           </div>
           <button
             type="button"
+            role="switch"
+            aria-checked={settings.voiceAudioReply}
+            aria-label="Toggle spoken voice replies"
             onClick={() =>
               updateSettings({ voiceAudioReply: !settings.voiceAudioReply })
             }
-            className={`h-6 w-11 rounded-full p-0.5 transition-colors ${
-              settings.voiceAudioReply ? "bg-[#10B981]" : "bg-[#2C2C2E]"
+            className={`relative h-7 w-12 shrink-0 rounded-full transition-colors ${
+              settings.voiceAudioReply
+                ? "bg-brand"
+                : "border border-line bg-subtle"
             }`}
           >
             <span
-              className={`block h-5 w-5 rounded-full bg-white transition-transform ${
-                settings.voiceAudioReply ? "translate-x-5" : "translate-x-0"
+              className={`block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                settings.voiceAudioReply ? "translate-x-6" : "translate-x-1"
               }`}
             />
           </button>
         </div>
 
-        {/* Compact markers */}
-        <div className="flex items-center justify-between rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] p-4">
-          <div className="flex items-center gap-3">
-            <MapPin className="h-5 w-5 text-[#10B981]" />
-            <div>
-              <p className="text-sm font-semibold text-white">
-                Compact Map Pills
-              </p>
-              <p className="text-xs text-[#A1A1AA]">
-                Smaller bus route badges on dense corridors
-              </p>
-            </div>
+        {/* Default Voice Language */}
+        <div className="rounded-card border border-line bg-surface p-3.5 shadow-card">
+          <div className="mb-2.5 text-[14px] font-semibold text-ink">
+            Voice Language
           </div>
-          <button
-            type="button"
-            onClick={() =>
-              updateSettings({ compactMarkers: !settings.compactMarkers })
-            }
-            className={`h-6 w-11 rounded-full p-0.5 transition-colors ${
-              settings.compactMarkers ? "bg-[#10B981]" : "bg-[#2C2C2E]"
-            }`}
-          >
-            <span
-              className={`block h-5 w-5 rounded-full bg-white transition-transform ${
-                settings.compactMarkers ? "translate-x-5" : "translate-x-0"
-              }`}
-            />
-          </button>
-        </div>
-
-        {/* Default voice language */}
-        <div className="rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] p-4">
-          <p className="text-sm font-semibold text-white">
-            Default Voice Language
-          </p>
-          <p className="mt-0.5 text-xs text-[#A1A1AA]">
-            Used for speech recognition and ETA replies
-          </p>
-          <div className="mt-3 grid grid-cols-3 gap-2">
-            {(["EN", "TE", "HI"] as VoiceLanguage[]).map((lang) => {
-              const active = settings.defaultLanguage === lang;
-              return (
-                <button
-                  key={lang}
-                  type="button"
-                  onClick={() => updateSettings({ defaultLanguage: lang })}
-                  className={`rounded-lg border py-2 text-xs font-semibold transition-colors ${
-                    active
-                      ? "border-[#10B981] bg-[#10B981] text-[#09090B]"
-                      : "border-[#2C2C2E] bg-[#121212] text-[#A1A1AA] hover:text-white"
-                  }`}
-                >
-                  {lang === "EN"
-                    ? "English"
-                    : lang === "TE"
-                      ? "తెలుగు (TE)"
-                      : "हिन्दी (HI)"}
-                </button>
-              );
-            })}
+          <div className="grid grid-cols-3 gap-2">
+            {(["EN", "TE", "HI"] as VoiceLanguage[]).map((lang) => (
+              <button
+                key={lang}
+                type="button"
+                onClick={() => updateSettings({ defaultLanguage: lang })}
+                className={`min-h-[44px] rounded-card border px-2 text-[13px] font-semibold transition-colors ${
+                  settings.defaultLanguage === lang
+                    ? "border-brand bg-brand-tint text-brand"
+                    : "border-line bg-subtle text-muted hover:text-ink"
+                }`}
+              >
+                {lang === "EN"
+                  ? "English"
+                  : lang === "TE"
+                  ? "తెలుగు"
+                  : "हिन्दी"}
+              </button>
+            ))}
           </div>
         </div>
       </div>

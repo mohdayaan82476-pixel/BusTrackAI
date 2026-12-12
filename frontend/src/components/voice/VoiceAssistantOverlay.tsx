@@ -64,28 +64,15 @@ export function VoiceAssistantOverlay() {
     settings,
   } = useTransit();
 
-  const bus5A = buses.find((b) => b.id === "5A") ?? buses[1] ?? buses[0];
-
   const [isListening, setIsListening] = useState(true);
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [textInput, setTextInput] = useState("");
   const [messages, setMessages] = useState<VoiceChatMessage[]>(() => [
     {
-      id: "seed-user",
-      role: "user",
-      text: "When will the next bus to Karimnagar arrive?",
-      timestamp: "Now",
-    },
-    {
       id: "seed-assistant",
       role: "assistant",
-      text: "The next bus (5A) arrives in 12 mins. It's 2.5 km away.",
-      timestamp: "Now",
-      matchedBus: {
-        ...bus5A,
-        etaMinutes: 12,
-        distanceKm: 2.5,
-      },
+      text: "Ask about any Hyderabad route, stop, or 24/7 Pushpak Airport bus in English, Telugu, or Hindi.",
+      timestamp: "Live",
     },
   ]);
 
@@ -209,43 +196,36 @@ export function VoiceAssistantOverlay() {
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: 24 }}
           transition={{ duration: 0.22, ease: "easeOut" }}
-          className="absolute inset-0 z-50 flex flex-col bg-[#121212]"
+          className="fixed inset-0 z-50 flex flex-col bg-canvas"
         >
           {/* Top Bar */}
-          <header className="flex shrink-0 items-center justify-between border-b border-[#2C2C2E] bg-[#121212] px-4 py-3.5">
+          <header className="flex shrink-0 items-center justify-between border-b border-line bg-surface px-4 py-3">
             <button
               type="button"
               onClick={() => setVoiceOpen(false)}
-              aria-label="Close Voice Assistant"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-white hover:bg-[#1C1C1E]"
+              aria-label="Close Voice Search"
+              className="flex h-10 w-10 items-center justify-center rounded-xl text-ink hover:bg-subtle"
             >
               <X className="h-5 w-5" />
             </button>
 
-            <h1 className="text-base font-semibold text-white">
-              Voice Assistant
-            </h1>
+            <h1 className="text-base font-semibold text-ink">Voice Search</h1>
 
-            {/* Interactive EN / TE / HI switcher pill */}
             <div
               role="group"
               aria-label="Voice language"
-              className="flex items-center rounded-full border border-[#2C2C2E] bg-[#1C1C1E] px-2 py-1 text-[11px] font-semibold"
+              className="flex items-center rounded-full border border-line bg-canvas px-2 py-1 text-[11px] font-semibold"
             >
               {LANGUAGES.map((lang, idx) => {
                 const active = voiceLanguage === lang;
                 return (
                   <React.Fragment key={lang}>
-                    {idx > 0 && (
-                      <span className="mx-1 text-[#52525B]">/</span>
-                    )}
+                    {idx > 0 && <span className="mx-1 text-line">/</span>}
                     <button
                       type="button"
                       onClick={() => setVoiceLanguage(lang)}
-                      className={`rounded px-1 transition-colors ${
-                        active
-                          ? "font-bold text-[#10B981]"
-                          : "text-[#A1A1AA] hover:text-white"
+                      className={`rounded px-1.5 py-0.5 transition-colors ${
+                        active ? "font-bold text-brand" : "text-muted hover:text-ink"
                       }`}
                     >
                       {lang}
@@ -267,7 +247,7 @@ export function VoiceAssistantOverlay() {
               {WAVEFORM_BARS.map((bar, i) => (
                 <motion.span
                   key={i}
-                  className="w-1 rounded-full bg-[#10B981]"
+                  className="w-1 rounded-full bg-brand"
                   animate={
                     isListening
                       ? { height: [bar.min, bar.max, bar.min] }
@@ -286,42 +266,45 @@ export function VoiceAssistantOverlay() {
                 />
               ))}
             </button>
-            <span className="mt-1.5 text-[11px] font-semibold tracking-widest text-[#10B981] uppercase">
-              {isListening ? "LISTENING..." : "PAUSED • TAP MIC"}
+            <span className="mt-1.5 text-xs font-medium text-muted">
+              {isListening ? "Listening..." : "Paused • Tap mic"}
             </span>
           </div>
 
-          {/* Chat Bubbles + Embedded Live Telemetry Card */}
-          <div className="flex-1 space-y-3.5 overflow-y-auto px-4 pb-4">
+          {/* Chat Bubbles */}
+          <div className="thin-scrollbar flex-1 space-y-3.5 overflow-y-auto px-4 pb-4">
             {messages.map((msg) => {
               if (msg.role === "user") {
                 return (
                   <div key={msg.id} className="flex justify-end">
-                    <div className="max-w-[82%] rounded-xl rounded-br-sm border border-[#3A3A3C] bg-[#2C2C2E] px-3.5 py-2.5 text-sm leading-relaxed text-white">
+                    <div className="max-w-[82%] rounded-xl rounded-br-sm bg-brand px-3.5 py-2.5 text-sm leading-relaxed text-white shadow-card">
                       {msg.text}
                     </div>
                   </div>
                 );
               }
 
-              const liveMatched = msg.matchedBus;
-              const liveRouteLabel =
-                liveMatched?.routeNumber === "5A"
-                  ? "Route 5A • Karimnagar Exp"
-                  : `Route ${liveMatched?.routeNumber ?? "218"} • ${
-                      liveMatched?.destination ?? "Hyderabad"
-                    }`;
+              const liveMatched =
+                msg.matchedBus &&
+                Number.isFinite(msg.matchedBus.lat) &&
+                Number.isFinite(msg.matchedBus.lng)
+                  ? msg.matchedBus
+                  : null;
+              const liveRouteLabel = liveMatched
+                ? `Route ${liveMatched.routeNumber} • ${
+                    liveMatched.destination || "Hyderabad"
+                  }`
+                : "";
 
               return (
                 <div key={msg.id} className="flex flex-col items-start gap-2.5">
-                  <div className="max-w-[88%] rounded-xl rounded-bl-sm border border-[#2C2C2E] bg-[#1C1C1E] px-3.5 py-2.5 text-sm leading-relaxed text-white">
+                  <div className="max-w-[88%] rounded-xl rounded-bl-sm border border-line bg-surface px-3.5 py-2.5 text-sm leading-relaxed text-ink shadow-card">
                     {msg.text}
                   </div>
 
                   {liveMatched && (
-                    <div className="w-full overflow-hidden rounded-xl border border-[#2C2C2E] bg-[#1C1C1E]">
-                      {/* Dark Google Map Mini-Preview */}
-                      <div className="relative h-32 w-full border-b border-[#2C2C2E] bg-[#121212]">
+                    <div className="w-full overflow-hidden rounded-xl border border-line bg-surface shadow-card md:max-w-md">
+                      <div className="relative h-32 w-full border-b border-line bg-subtle">
                         <SmartBusMap
                           buses={[liveMatched]}
                           focusBus={liveMatched}
@@ -336,23 +319,22 @@ export function VoiceAssistantOverlay() {
                           showMissingKeyBanner={false}
                           mapInstanceId={`voice-preview-${msg.id}`}
                         />
-                        <div className="pointer-events-none absolute left-2.5 top-2.5 z-10 flex items-center gap-1.5 rounded-md border border-[#2C2C2E] bg-[#121212]/90 px-2 py-1 text-[11px] font-medium text-[#10B981]">
-                          <Navigation className="h-3 w-3" />
-                          <span>Live Telemetry</span>
+                        <div className="pointer-events-none absolute left-2.5 top-2.5 z-10 flex items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1 text-[11px] font-medium text-ink shadow-card">
+                          <Navigation className="h-3 w-3 text-brand" />
+                          <span>Live position</span>
                         </div>
                       </div>
 
-                      {/* Card Footer */}
                       <div className="flex items-center justify-between gap-3 p-3.5">
                         <div className="min-w-0">
-                          <p className="truncate text-sm font-semibold text-white">
+                          <p className="truncate text-sm font-semibold text-ink">
                             {liveRouteLabel}
                           </p>
-                          <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-[#10B981]">
+                          <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-live tabular-nums">
                             <Clock className="h-3.5 w-3.5 shrink-0" />
                             <span>
                               {liveMatched.etaMinutes} min arrival (
-                              {liveMatched.distanceKm} km)
+                              {liveMatched.distanceKm.toFixed(1)} km)
                             </span>
                           </p>
                         </div>
@@ -360,9 +342,9 @@ export function VoiceAssistantOverlay() {
                         <button
                           type="button"
                           onClick={() => handleTrackLive(liveMatched.id)}
-                          className="flex shrink-0 items-center gap-1.5 rounded-lg bg-[#10B981] px-3.5 py-2 text-xs font-bold text-[#09090B] transition-opacity hover:opacity-95 active:scale-95"
+                          className="flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-semibold text-white hover:bg-brand-hover"
                         >
-                          <span>Track Live</span>
+                          <span>Stops</span>
                           <ArrowRight className="h-3.5 w-3.5" />
                         </button>
                       </div>
@@ -374,7 +356,6 @@ export function VoiceAssistantOverlay() {
             <div ref={chatEndRef} />
           </div>
 
-          {/* Keyboard Input Fallback Bar */}
           <AnimatePresence>
             {showKeyboard && (
               <motion.form
@@ -385,7 +366,7 @@ export function VoiceAssistantOverlay() {
                   e.preventDefault();
                   void handleSubmitQuery(textInput);
                 }}
-                className="border-t border-[#2C2C2E] bg-[#1C1C1E] px-4 py-2.5"
+                className="border-t border-line bg-surface px-4 py-2.5"
               >
                 <div className="flex items-center gap-2">
                   <input
@@ -397,15 +378,15 @@ export function VoiceAssistantOverlay() {
                         ? "బస్సు రూట్ లేదా గమ్యాన్ని టైప్ చేయండి..."
                         : voiceLanguage === "HI"
                           ? "बस नंबर या गंतव्य लिखें..."
-                          : "Ask about bus 218, 5A, Gachibowli, KPHB..."
+                          : "Ask about route 218, 10H, Gachibowli, KPHB..."
                     }
-                    className="flex-1 rounded-xl border border-[#2C2C2E] bg-[#121212] px-3.5 py-2 text-sm text-white placeholder:text-[#A1A1AA] focus:border-[#10B981] focus:outline-none"
+                    className="flex-1 rounded-xl border border-line bg-canvas px-3.5 py-2 text-sm text-ink placeholder:text-muted focus:border-brand focus:outline-none"
                     autoFocus
                   />
                   <button
                     type="submit"
                     aria-label="Send query"
-                    className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#10B981] text-[#09090B] active:scale-95"
+                    className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand text-white hover:bg-brand-hover"
                   >
                     <Send className="h-4 w-4" />
                   </button>
@@ -414,8 +395,7 @@ export function VoiceAssistantOverlay() {
             )}
           </AnimatePresence>
 
-          {/* Bottom Dock with generous pb-6 so "Tap to speak" is never clipped */}
-          <footer className="shrink-0 border-t border-[#2C2C2E] bg-[#121212] px-5 pt-4 pb-6">
+          <footer className="shrink-0 border-t border-line bg-surface px-5 pt-4 pb-6">
             <div className="relative flex items-center justify-center">
               <button
                 type="button"
@@ -423,8 +403,8 @@ export function VoiceAssistantOverlay() {
                 aria-label="Toggle keyboard input"
                 className={`absolute left-2 flex h-11 w-11 items-center justify-center rounded-xl border transition-colors ${
                   showKeyboard
-                    ? "border-[#10B981] bg-[#1C1C1E] text-[#10B981]"
-                    : "border-[#2C2C2E] bg-[#1C1C1E] text-[#A1A1AA] hover:text-white"
+                    ? "border-brand bg-brand-tint text-brand"
+                    : "border-line bg-canvas text-muted hover:text-ink"
                 }`}
               >
                 <Keyboard className="h-5 w-5" />
@@ -434,12 +414,12 @@ export function VoiceAssistantOverlay() {
                 type="button"
                 onClick={toggleMicListening}
                 aria-label="Tap to speak"
-                className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#10B981] text-[#09090B] transition-transform hover:scale-105 active:scale-95"
+                className="flex h-14 w-14 items-center justify-center rounded-2xl bg-brand text-white shadow-float hover:bg-brand-hover"
               >
                 <Mic className="h-6 w-6" strokeWidth={2.2} />
               </button>
             </div>
-            <p className="mt-2.5 text-center text-xs font-medium text-[#A1A1AA]">
+            <p className="mt-2.5 text-center text-xs font-medium text-muted">
               Tap to speak
             </p>
           </footer>

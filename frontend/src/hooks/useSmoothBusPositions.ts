@@ -29,6 +29,7 @@ export interface SmoothBusPoint {
   lng: number;
   bearing: number;
   speedKmh: number;
+  motionState?: BusMotionState;
 }
 
 const EARTH_RADIUS_KM = 6371.0;
@@ -227,11 +228,18 @@ export function useSmoothBusPositions(
   const [positions, setPositions] = useState<Map<string, SmoothBusPoint>>(() => {
     const init = new Map<string, SmoothBusPoint>();
     for (const b of buses) {
+      const initDest = extractRouteAnchors(b).destPoint;
+      const initArrived =
+        b.motionState === "arrived" ||
+        (initDest !== null &&
+          haversineMeters(b.lat, b.lng, initDest.lat, initDest.lng) <= 40 &&
+          b.speedKmh <= 5);
       init.set(b.id, {
-        lat: b.lat,
-        lng: b.lng,
+        lat: initArrived && initDest ? initDest.lat : b.lat,
+        lng: initArrived && initDest ? initDest.lng : b.lng,
         bearing: b.bearing,
-        speedKmh: b.speedKmh,
+        speedKmh: initArrived ? 0 : b.speedKmh,
+        motionState: initArrived ? "arrived" : b.motionState,
       });
     }
     return init;
@@ -248,21 +256,39 @@ export function useSmoothBusPositions(
       const existing = map.get(bus.id);
       const serverTs = parseServerTs(bus.updatedAt);
       const anchors = extractRouteAnchors(bus);
+      const arrivedAtDest =
+        bus.motionState === "arrived" ||
+        (anchors.destPoint !== null &&
+          haversineMeters(
+            bus.lat,
+            bus.lng,
+            anchors.destPoint.lat,
+            anchors.destPoint.lng
+          ) <= 40 &&
+          bus.speedKmh <= 5);
+      const resolvedMotionState: BusMotionState | undefined = arrivedAtDest
+        ? "arrived"
+        : bus.motionState;
+      const resolvedLat =
+        arrivedAtDest && anchors.destPoint ? anchors.destPoint.lat : bus.lat;
+      const resolvedLng =
+        arrivedAtDest && anchors.destPoint ? anchors.destPoint.lng : bus.lng;
+      const resolvedSpeed = arrivedAtDest ? 0 : bus.speedKmh;
 
       if (!existing) {
         map.set(bus.id, {
-          startLat: bus.lat,
-          startLng: bus.lng,
-          targetLat: bus.lat,
-          targetLng: bus.lng,
-          currentLat: bus.lat,
-          currentLng: bus.lng,
+          startLat: resolvedLat,
+          startLng: resolvedLng,
+          targetLat: resolvedLat,
+          targetLng: resolvedLng,
+          currentLat: resolvedLat,
+          currentLng: resolvedLng,
           startTime: now,
           durationMs: DEFAULT_DURATION_MS,
           bearing: bus.bearing,
           targetBearing: bus.bearing,
-          speedKmh: bus.speedKmh,
-          motionState: bus.motionState,
+          speedKmh: resolvedSpeed,
+          motionState: resolvedMotionState,
           lastUpdateTs: now,
           lastServerTimestamp: serverTs,
           ...anchors,
@@ -284,26 +310,26 @@ export function useSmoothBusPositions(
       const jumpFromCurrentKm = haversineKm(
         existing.currentLat,
         existing.currentLng,
-        bus.lat,
-        bus.lng
+        resolvedLat,
+        resolvedLng
       );
       const jumpFromCurrentMeters = jumpFromCurrentKm * 1000;
 
       // Snap immediately if trip reset / large jump (> 500m) or arrived at destination
-      if (jumpFromCurrentKm > JUMP_SNAP_KM || bus.motionState === "arrived") {
+      if (jumpFromCurrentKm > JUMP_SNAP_KM || resolvedMotionState === "arrived") {
         map.set(bus.id, {
-          startLat: bus.lat,
-          startLng: bus.lng,
-          targetLat: bus.lat,
-          targetLng: bus.lng,
-          currentLat: bus.lat,
-          currentLng: bus.lng,
+          startLat: resolvedLat,
+          startLng: resolvedLng,
+          targetLat: resolvedLat,
+          targetLng: resolvedLng,
+          currentLat: resolvedLat,
+          currentLng: resolvedLng,
           startTime: now,
           durationMs: DEFAULT_DURATION_MS,
           bearing: bus.bearing,
           targetBearing: bus.bearing,
-          speedKmh: bus.motionState === "arrived" ? 0 : bus.speedKmh,
-          motionState: bus.motionState,
+          speedKmh: resolvedSpeed,
+          motionState: resolvedMotionState,
           lastUpdateTs: now,
           lastServerTimestamp: serverTs ?? existing.lastServerTimestamp,
           ...anchors,
@@ -410,6 +436,7 @@ export function useSmoothBusPositions(
           lng: entry.currentLng,
           bearing: entry.bearing,
           speedKmh: entry.speedKmh,
+          motionState: entry.motionState,
         });
       }
       lastEmittedRef.current = snapshot;
@@ -489,10 +516,14 @@ export function useSmoothBusPositions(
         if (!hasSignificantDelta) {
           for (const [id, entry] of map.entries()) {
             const prev = prevEmitted.get(id);
+            const bearingDelta = prev
+              ? Math.abs(((entry.bearing - prev.bearing + 540) % 360) - 180)
+              : 0;
             if (
               !prev ||
               Math.abs(entry.currentLat - prev.lat) >= MIN_DEG_DELTA ||
-              Math.abs(entry.currentLng - prev.lng) >= MIN_DEG_DELTA
+              Math.abs(entry.currentLng - prev.lng) >= MIN_DEG_DELTA ||
+              bearingDelta >= 1.5
             ) {
               hasSignificantDelta = true;
               break;
@@ -509,6 +540,7 @@ export function useSmoothBusPositions(
               lng: entry.currentLng,
               bearing: entry.bearing,
               speedKmh: entry.speedKmh,
+              motionState: entry.motionState,
             });
           }
           lastEmittedRef.current = snapshot;

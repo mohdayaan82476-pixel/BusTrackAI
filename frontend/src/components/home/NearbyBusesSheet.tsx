@@ -1,53 +1,127 @@
 "use client";
 
-import React, { useState } from "react";
-import { useRouter } from "next/navigation";
+import React, { useEffect, useRef, useState } from "react";
 import { motion, PanInfo } from "framer-motion";
-import { Bus, ChevronUp, ChevronDown } from "lucide-react";
-import { BusStatusSeverity, BusTelemetry } from "@/types/transit";
-import { HorizontalScrollStrip } from "@/components/ui/HorizontalScrollStrip";
+import {
+  AlertCircle,
+  CalendarClock,
+  ChevronDown,
+  ChevronUp,
+  Expand,
+  Plane,
+  RefreshCw,
+} from "lucide-react";
+import { BusTelemetry, ServiceFilterChip } from "@/types/transit";
+import { BusCard, BusCardSkeleton } from "./BusCard";
+import { ServiceFilterChips } from "./ServiceFilterChips";
+import { InlineBusDetailView } from "@/components/bus/InlineBusDetailView";
+
+type SheetSnap = "peek" | "half" | "full";
 
 interface NearbyBusesSheetProps {
   buses: BusTelemetry[];
   selectedBusId: string | null;
   onSelectBus: (bus: BusTelemetry) => void;
+  activeFilter: ServiceFilterChip;
+  onSelectFilter: (filter: ServiceFilterChip) => void;
+  filterCounts: {
+    city: number;
+    pushpak: number;
+    intercity: number;
+  };
+  isNightServiceIST?: boolean;
+  loadingLiveFeed?: boolean;
+  feedError?: boolean;
+  onRetry?: () => void;
+  onExpandArea?: () => void;
+  onViewMorningSchedule?: () => void;
+  detailMode?: "live" | "scheduled" | null;
+  detailBusId?: string | null;
+  detailRouteId?: string | null;
+  onCloseDetail?: () => void;
+  onRoutePathReady?: (bus: BusTelemetry) => void;
+  onScrollFreezeChange?: (frozen: boolean) => void;
 }
 
-const BADGE_STYLE: Record<BusStatusSeverity, string> = {
-  on_time: "bg-[#10B981] text-[#09090B]",
-  minor_delay: "bg-[#F59E0B] text-[#09090B]",
-  heavy_delay: "bg-[#EF4444] text-white",
-};
-
-const ETA_COLOR: Record<BusStatusSeverity, string> = {
-  on_time: "text-[#10B981]",
-  minor_delay: "text-[#F59E0B]",
-  heavy_delay: "text-[#EF4444]",
-};
-
-const PILL_STYLE: Record<BusStatusSeverity, string> = {
-  on_time: "bg-[#10B981]/15 text-[#10B981]",
-  minor_delay: "bg-[#F59E0B]/15 text-[#F59E0B]",
-  heavy_delay: "bg-[#EF4444]/15 text-[#EF4444]",
+const SNAP_HEIGHT: Record<SheetSnap, string> = {
+  peek: "25dvh",
+  half: "50dvh",
+  full: "90dvh",
 };
 
 export function NearbyBusesSheet({
   buses,
   selectedBusId,
   onSelectBus,
+  activeFilter,
+  onSelectFilter,
+  filterCounts,
+  isNightServiceIST = false,
+  loadingLiveFeed = false,
+  feedError = false,
+  onRetry,
+  onExpandArea,
+  onViewMorningSchedule,
+  detailMode = null,
+  detailBusId = null,
+  detailRouteId = null,
+  onCloseDetail,
+  onRoutePathReady,
+  onScrollFreezeChange,
 }: NearbyBusesSheetProps) {
-  const router = useRouter();
-  const [expanded, setExpanded] = useState(false);
+  const [snap, setSnap] = useState<SheetSnap>("half");
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollRef = useRef<number>(0);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (detailMode) {
+      if (snap === "peek") setSnap("half");
+    } else if (listRef.current && savedScrollRef.current > 0) {
+      const top = savedScrollRef.current;
+      requestAnimationFrame(() => {
+        if (listRef.current) listRef.current.scrollTop = top;
+      });
+    }
+  }, [detailMode, snap]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    };
+  }, []);
+
+  const handleDragStart = () => {
+    onScrollFreezeChange?.(true);
+  };
 
   const handleDragEnd = (
     _event: MouseEvent | TouchEvent | PointerEvent,
     info: PanInfo
   ) => {
-    if (info.offset.y < -35 || info.velocity.y < -250) {
-      setExpanded(true);
-    } else if (info.offset.y > 35 || info.velocity.y > 250) {
-      setExpanded(false);
+    if (info.offset.y < -40 || info.velocity.y < -280) {
+      setSnap((prev) => (prev === "peek" ? "half" : "full"));
+    } else if (info.offset.y > 40 || info.velocity.y > 280) {
+      setSnap((prev) => (prev === "full" ? "half" : "peek"));
     }
+    setTimeout(() => onScrollFreezeChange?.(false), 300);
+  };
+
+  const toggleSnap = () => {
+    setSnap((prev) =>
+      prev === "peek" ? "half" : prev === "half" ? "full" : "peek"
+    );
+  };
+
+  const handleListScroll = () => {
+    if (listRef.current) {
+      savedScrollRef.current = listRef.current.scrollTop;
+    }
+    onScrollFreezeChange?.(true);
+    if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = setTimeout(() => {
+      onScrollFreezeChange?.(false);
+    }, 800);
   };
 
   return (
@@ -55,135 +129,147 @@ export function NearbyBusesSheet({
       aria-label="Nearby Buses"
       drag="y"
       dragConstraints={{ top: 0, bottom: 0 }}
-      dragElastic={0.18}
+      dragElastic={0.14}
+      onDragStart={handleDragStart}
       onDragEnd={handleDragEnd}
-      animate={{ height: expanded ? 300 : 176 }}
-      transition={{ type: "spring", damping: 28, stiffness: 320 }}
-      className="relative z-30 flex w-full shrink-0 flex-col rounded-t-2xl border-t border-[#2C2C2E] bg-[#1C1C1E] px-4 pt-2 pb-2.5"
+      animate={{ height: SNAP_HEIGHT[snap] }}
+      transition={{ type: "spring", damping: 30, stiffness: 320 }}
+      className="relative z-30 flex max-h-[calc(100dvh-64px)] w-full shrink-0 flex-col rounded-t-[16px] border-t border-line bg-surface shadow-float"
     >
-      {/* Drag Handle */}
+      {/* Grabber Handle */}
       <button
         type="button"
-        onClick={() => setExpanded((prev) => !prev)}
-        aria-label={expanded ? "Collapse nearby buses" : "Expand nearby buses"}
-        className="mx-auto mb-2 flex w-16 flex-col items-center justify-center py-0.5"
+        onClick={toggleSnap}
+        aria-label="Resize nearby buses sheet"
+        className="mx-auto flex min-h-[28px] w-24 shrink-0 items-center justify-center pt-1"
       >
-        <span className="h-1 w-10 rounded-full bg-[#3A3A3C]" />
+        <span className="h-1 w-10 rounded-full bg-line" />
       </button>
 
-      {/* Sheet Header */}
-      <div className="mb-2 flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <h2 className="text-[15px] font-semibold text-white">Nearby Buses</h2>
-          {expanded ? (
-            <ChevronDown className="h-4 w-4 text-[#A1A1AA]" />
-          ) : (
-            <ChevronUp className="h-4 w-4 text-[#A1A1AA]" />
-          )}
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="h-1.5 w-1.5 rounded-full bg-[#10B981]" />
-          <span className="text-xs font-medium text-[#A1A1AA]">
-            Live feeds active
-          </span>
-        </div>
-      </div>
+      {detailMode ? (
+        <InlineBusDetailView
+          mode={detailMode}
+          busId={detailBusId ?? undefined}
+          routeIdOrNumber={detailRouteId ?? undefined}
+          onBack={() => onCloseDetail?.()}
+          onRoutePathReady={onRoutePathReady}
+        />
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col px-4 pb-2">
+          {/* Horizontally Scrollable Filter Chips (36px height, 12px gap) */}
+          <div className="mb-2 shrink-0">
+            <ServiceFilterChips
+              activeFilter={activeFilter}
+              onSelectFilter={onSelectFilter}
+              counts={filterCounts}
+            />
+          </div>
 
-      {/* Horizontal Scrollable Cards */}
-      <HorizontalScrollStrip
-        ariaLabel="Nearby Buses Carousel"
-        scrollStep={274}
-        showArrows={true}
-        className="gap-3 pb-1"
-      >
-        {buses.map((bus) => {
-          const isSelected = selectedBusId === bus.id;
-          return (
-            <motion.div
-              key={bus.id}
-              whileTap={{ scale: 0.98 }}
-              onClick={() => {
-                onSelectBus(bus);
-                router.push(`/bus/${encodeURIComponent(bus.id)}`);
-              }}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  onSelectBus(bus);
-                  router.push(`/bus/${encodeURIComponent(bus.id)}`);
-                }
-              }}
-              className={`w-[262px] min-w-[262px] max-w-[262px] shrink-0 cursor-grab active:cursor-grabbing rounded-xl border bg-[#121212] p-3.5 transition-colors ${
-                isSelected
-                  ? "border-[#10B981]"
-                  : "border-[#2C2C2E] hover:border-[#3F3F46]"
-              }`}
-            >
-              <div className="mb-2.5 flex items-center justify-between">
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-bold ${
-                    BADGE_STYLE[bus.severity]
-                  }`}
-                >
-                  <Bus className="h-3.5 w-3.5" strokeWidth={2.4} />
-                  <span>{bus.routeNumber}</span>
-                </span>
-                <span
-                  className={`text-sm font-bold ${ETA_COLOR[bus.severity]}`}
-                >
-                  {bus.etaMinutes} min
-                </span>
-              </div>
-
-              <p className="truncate text-sm font-semibold text-white">
-                {bus.routeName}
-              </p>
-
-              <div className="mt-2.5 flex items-center justify-between text-xs">
-                <span className="text-[#A1A1AA]">
-                  {bus.distanceKm} km away
-                </span>
-                <span
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                    PILL_STYLE[bus.severity]
-                  }`}
-                >
-                  {bus.statusLabel}
-                </span>
-              </div>
-            </motion.div>
-          );
-        })}
-      </HorizontalScrollStrip>
-
-      {/* Extra details visible when sheet is dragged/expanded upward */}
-      {expanded && (
-        <div className="mt-3 flex-1 space-y-2 overflow-y-auto border-t border-[#2C2C2E] pt-3">
-          <p className="text-[11px] font-semibold tracking-wider text-[#A1A1AA] uppercase">
-            Next Corridor Arrivals
-          </p>
-          {buses.slice(0, 3).map((bus) => (
+          {/* Sheet Header */}
+          <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
             <button
-              key={`row-${bus.id}`}
               type="button"
-              onClick={() => router.push(`/bus/${encodeURIComponent(bus.id)}`)}
-              className="flex w-full items-center justify-between rounded-xl border border-[#2C2C2E] bg-[#121212] px-3 py-2 text-left hover:border-[#3F3F46]"
+              onClick={toggleSnap}
+              className="flex min-h-[36px] min-w-0 items-center gap-1.5 text-left"
             >
-              <div className="min-w-0 flex-1 pr-2">
-                <p className="truncate text-xs font-semibold text-white">
-                  {bus.routeNumber} • {bus.nextStop}
-                </p>
-                <p className="text-[11px] text-[#A1A1AA]">
-                  {bus.speedKmh} km/h • {bus.occupancy} occupancy
-                </p>
-              </div>
-              <span className={`text-xs font-bold ${ETA_COLOR[bus.severity]}`}>
-                {bus.etaMinutes}m
-              </span>
+              <h2 className="truncate text-[14px] font-semibold text-ink tabular-nums">
+                {buses.length} {buses.length === 1 ? "bus" : "buses"} nearby
+              </h2>
+              {snap === "full" ? (
+                <ChevronDown className="h-4 w-4 shrink-0 text-muted" />
+              ) : (
+                <ChevronUp className="h-4 w-4 shrink-0 text-muted" />
+              )}
             </button>
-          ))}
+          </div>
+
+          {/* Scrollable Bus List / States */}
+          <div
+            ref={listRef}
+            onScroll={handleListScroll}
+            onPointerDown={(e) => e.stopPropagation()}
+            className="thin-scrollbar min-h-0 flex-1 space-y-2 overflow-y-auto pb-1"
+          >
+            {loadingLiveFeed && buses.length === 0 ? (
+              <>
+                <BusCardSkeleton />
+                <BusCardSkeleton />
+                <BusCardSkeleton />
+              </>
+            ) : feedError && buses.length === 0 ? (
+              <div className="rounded-card border border-line bg-canvas p-4 text-center">
+                <AlertCircle className="mx-auto mb-2 h-6 w-6 text-heavy" />
+                <p className="text-[14px] font-semibold text-ink">
+                  Unable to reach live transit feed
+                </p>
+                <p className="mt-1 text-[12px] text-muted">
+                  Check your connection and try loading TGSRTC buses again.
+                </p>
+                {onRetry && (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="mt-3 inline-flex min-h-[44px] items-center justify-center gap-2 rounded-card bg-brand px-4 py-2 text-[13px] font-semibold text-white transition-colors hover:bg-brand-hover"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                    <span>Retry</span>
+                  </button>
+                )}
+              </div>
+            ) : buses.length === 0 ? (
+              <div className="rounded-card border border-line bg-canvas p-4 text-center">
+                <p className="text-[14px] font-semibold text-ink">
+                  No buses nearby. Try a wider area
+                </p>
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                  {onExpandArea && (
+                    <button
+                      type="button"
+                      onClick={onExpandArea}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-card border border-line bg-surface px-3.5 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
+                    >
+                      <Expand className="h-4 w-4 text-brand" />
+                      <span>Widen Search (18 km)</span>
+                    </button>
+                  )}
+                  {activeFilter !== "pushpak" && isNightServiceIST && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectFilter("pushpak")}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-card border border-line bg-surface px-3.5 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
+                    >
+                      <Plane className="h-4 w-4 text-brand" />
+                      <span>24/7 Airport Buses</span>
+                    </button>
+                  )}
+                  {onViewMorningSchedule && (
+                    <button
+                      type="button"
+                      onClick={onViewMorningSchedule}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-card bg-brand px-3.5 py-2 text-[13px] font-semibold text-white hover:bg-brand-hover"
+                    >
+                      <CalendarClock className="h-4 w-4" />
+                      <span>Morning Schedule</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              buses.map((bus) => (
+                <BusCard
+                  key={bus.id}
+                  bus={bus}
+                  selected={selectedBusId === bus.id}
+                  onClick={() => {
+                    if (listRef.current) {
+                      savedScrollRef.current = listRef.current.scrollTop;
+                    }
+                    onSelectBus(bus);
+                  }}
+                />
+              ))
+            )}
+          </div>
         </div>
       )}
     </motion.section>

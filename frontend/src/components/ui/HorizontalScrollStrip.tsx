@@ -135,7 +135,7 @@ export function HorizontalScrollStrip({
           type="button"
           onClick={() => scrollByStep(-scrollStep)}
           aria-label="Scroll left"
-          className="absolute left-0 top-1/2 z-20 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-zinc-950/85 text-white shadow-lg backdrop-blur-md transition-opacity hover:bg-zinc-900 active:scale-95"
+          className="absolute left-0 top-1/2 z-20 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-line bg-surface text-ink shadow-float transition-colors hover:bg-subtle active:scale-95"
         >
           <ChevronLeft className="h-4 w-4" />
         </button>
@@ -162,7 +162,7 @@ export function HorizontalScrollStrip({
           type="button"
           onClick={() => scrollByStep(scrollStep)}
           aria-label="Scroll right"
-          className="absolute right-0 top-1/2 z-20 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-zinc-950/85 text-white shadow-lg backdrop-blur-md transition-opacity hover:bg-zinc-900 active:scale-95"
+          className="absolute right-0 top-1/2 z-20 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-line bg-surface text-ink shadow-float transition-colors hover:bg-subtle active:scale-95"
         >
           <ChevronRight className="h-4 w-4" />
         </button>

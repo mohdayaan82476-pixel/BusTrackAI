@@ -1,24 +1,48 @@
 import {
   AnalyticsOverview,
+  BusStopsTimelineResponse,
+  BusStopTimelineItem,
   BusTelemetry,
   CrowdReport,
   ReportIssueType,
   RetrainResult,
+  RouteScheduleResponse,
   SearchSuggestionsResponse,
+  ServiceType,
   StopSuggestion,
+  TripPlanBusResult,
+  TripPlanResponse,
+  VoiceLanguage,
   VoiceQueryRequest,
   VoiceQueryResponse,
 } from "@/types/transit";
-import {
-  INITIAL_BUSES,
-  INITIAL_REPORTS,
-  resolveMockVoiceQuery,
-} from "./mockTransitData";
 
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.trim() ||
   process.env.NEXT_PUBLIC_API_BASE_URL?.trim() ||
   "http://localhost:8000";
+
+export function normalizeTransitText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[.'’]/g, "")
+    .replace(/[-_,]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function compactTransitText(text: string): string {
+  return normalizeTransitText(text).replace(/[\s/]+/g, "");
+}
+
+export function matchesTransitQuery(targetText: string, rawQuery: string): boolean {
+  const normQuery = normalizeTransitText(rawQuery);
+  if (!normQuery) return true;
+  const normTarget = normalizeTransitText(targetText);
+  if (normTarget.includes(normQuery)) return true;
+  const compQuery = compactTransitText(rawQuery);
+  return compQuery.length >= 3 && compactTransitText(targetText).includes(compQuery);
+}
 
 function getWsUrl(): string {
   const wsBase = API_BASE_URL.replace(/^http:/i, "ws:").replace(
@@ -65,22 +89,31 @@ export async function fetchHealth(): Promise<BackendHealth | null> {
 export async function fetchNearbyBuses(
   lat = 17.4375,
   lon = 78.4483,
-  radiusKm = 8
+  radiusKm = 8,
+  serviceType?: ServiceType
 ): Promise<{ buses: BusTelemetry[]; fromBackend: boolean }> {
   try {
+    const params = new URLSearchParams({
+      lat: String(lat),
+      lon: String(lon),
+      radius_km: String(radiusKm),
+    });
+    if (serviceType) {
+      params.set("service_type", serviceType);
+    }
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/buses/nearby?lat=${lat}&lon=${lon}&radius_km=${radiusKm}`
+      `${API_BASE_URL}/api/v1/buses/nearby?${params.toString()}`
     );
     if (res.ok) {
       const data = (await res.json()) as BusTelemetry[];
-      if (Array.isArray(data) && data.length > 0) {
+      if (Array.isArray(data)) {
         return { buses: data, fromBackend: true };
       }
     }
   } catch {
-    // Fallback cleanly to local mock data when backend is offline
+    // Strict real-time mode: return empty verified fleet rather than fake buses
   }
-  return { buses: INITIAL_BUSES, fromBackend: false };
+  return { buses: [], fromBackend: false };
 }
 
 export async function fetchBusDetails(
@@ -94,16 +127,79 @@ export async function fetchBusDetails(
       return (await res.json()) as BusTelemetry;
     }
   } catch {
-    // Fallback cleanly to local mock data
+    // Backend offline or timed out
   }
 
-  return (
-    INITIAL_BUSES.find(
-      (b) =>
-        b.id.toLowerCase() === busId.toLowerCase() ||
-        b.routeNumber.toLowerCase() === busId.toLowerCase()
-    ) ?? null
-  );
+  return null;
+}
+
+export async function fetchBusDetailsWithOutcome(busId: string): Promise<
+  | { kind: "telemetry"; bus: BusTelemetry }
+  | { kind: "missing" }
+  | { kind: "error" }
+> {
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE_URL}/api/v1/buses/${encodeURIComponent(busId)}`,
+      {},
+      5000
+    );
+    if (res.ok) {
+      const bus = (await res.json()) as BusTelemetry;
+      return { kind: "telemetry", bus };
+    }
+    if (res.status === 404) {
+      return { kind: "missing" };
+    }
+    return { kind: "error" };
+  } catch {
+    return { kind: "error" };
+  }
+}
+
+export async function fetchNearbyStops(
+  lat = 17.4375,
+  lon = 78.4483,
+  radiusM = 500,
+  limit = 6
+): Promise<StopSuggestion[]> {
+  try {
+    const params = new URLSearchParams({
+      lat: String(lat),
+      lon: String(lon),
+      radius_m: String(radiusM),
+      limit: String(limit),
+    });
+    const res = await fetchWithTimeout(
+      `${API_BASE_URL}/api/v1/stops/nearby?${params.toString()}`,
+      {},
+      5000
+    );
+    if (res.ok) {
+      return (await res.json()) as StopSuggestion[];
+    }
+  } catch {
+    // Offline fallback
+  }
+  return [];
+}
+
+export async function fetchRouteSchedule(
+  routeIdOrNumber: string
+): Promise<RouteScheduleResponse | null> {
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE_URL}/api/v1/routes/${encodeURIComponent(routeIdOrNumber)}/schedule`,
+      {},
+      6000
+    );
+    if (res.ok) {
+      return (await res.json()) as RouteScheduleResponse;
+    }
+  } catch {
+    // Offline
+  }
+  return null;
 }
 
 export async function submitCrowdReport(payload: {
@@ -153,13 +249,59 @@ export async function fetchCrowdReports(busId?: string): Promise<CrowdReport[]> 
   }
 
   return busId
-    ? INITIAL_REPORTS.filter((r) => r.busId === busId)
-    : INITIAL_REPORTS;
+    ? []
+    : [];
+}
+
+function buildOfflineVoiceResponse(
+  query: string,
+  language: VoiceLanguage,
+  currentBuses: BusTelemetry[]
+): VoiceQueryResponse {
+  const q = query.toLowerCase().trim();
+  const matched =
+    currentBuses.find(
+      (b) =>
+        q.includes(b.routeNumber.toLowerCase()) ||
+        q.includes(b.destination.toLowerCase()) ||
+        q.includes(b.origin.toLowerCase()) ||
+        b.stops.some((s) => q.includes(s.name.toLowerCase()))
+    ) ?? currentBuses[0];
+
+  if (!matched) {
+    const emptyMsg =
+      language === "TE"
+        ? "ప్రస్తుతం ఈ ప్రాంతంలో లైవ్ TGSRTC బస్సులు నడవడం లేదు."
+        : language === "HI"
+          ? "इस समय इस क्षेत्र में कोई लाइव TGSRTC बस उपलब्ध नहीं है।"
+          : "No verified live TGSRTC buses are currently running in this area.";
+    return {
+      response: emptyMsg,
+      language,
+      intent: "no_live_buses",
+      matchedBus: null,
+    };
+  }
+
+  const eta = matched.etaMinutes;
+  const dist = matched.distanceKm;
+  const response =
+    language === "TE"
+      ? `తదుపరి బస్సు (${matched.routeNumber}) ${eta} నిమిషాల్లో వస్తుంది. ఇది ${dist} కి.మీ దూరంలో ఉంది.`
+      : language === "HI"
+        ? `अगली बस (${matched.routeNumber}) ${eta} मिनट में पहुंचेगी। यह ${dist} किमी दूर है।`
+        : `The next verified bus (${matched.routeNumber}) arrives in ${eta} mins (${dist} km away).`;
+  return {
+    response,
+    language,
+    intent: "next_bus_eta",
+    matchedBus: matched,
+  };
 }
 
 export async function queryVoiceAssistant(
   req: VoiceQueryRequest,
-  currentBuses: BusTelemetry[] = INITIAL_BUSES
+  currentBuses: BusTelemetry[] = []
 ): Promise<VoiceQueryResponse> {
   try {
     const res = await fetchWithTimeout(
@@ -180,60 +322,82 @@ export async function queryVoiceAssistant(
       return (await res.json()) as VoiceQueryResponse;
     }
   } catch {
-    // Fallback cleanly to local multilingual intent matcher
+    // Use currently verified live buses if voice endpoint unreachable
   }
 
-  return resolveMockVoiceQuery(req.query, req.language, currentBuses);
+  return buildOfflineVoiceResponse(req.query, req.language, currentBuses);
 }
 
 export async function searchTransit(
   query: string,
-  fallbackBuses: BusTelemetry[] = INITIAL_BUSES
+  fallbackBuses: BusTelemetry[] = []
 ): Promise<SearchSuggestionsResponse> {
   const trimmed = query.trim();
-  if (!trimmed) return { buses: [], stops: [] };
+  if (!trimmed) {
+    return {
+      buses: [],
+      stops: [],
+      liveBuses: [],
+      scheduledRoutes: [],
+      serviceStatus: "live",
+    };
+  }
 
   try {
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/search?q=${encodeURIComponent(trimmed)}&limit=5`
+      `${API_BASE_URL}/api/v1/buses/search?q=${encodeURIComponent(trimmed)}&limit=8`,
+      {},
+      6500
     );
     if (res.ok) {
       return (await res.json()) as SearchSuggestionsResponse;
     }
   } catch {
-    // Fallback cleanly to local search across active buses & stops
+    // Fallback cleanly to normalized local search across active buses & stops
   }
 
-  const needle = trimmed.toLowerCase();
   const matchedBuses = fallbackBuses
     .filter(
       (b) =>
-        b.routeNumber.toLowerCase().includes(needle) ||
-        b.routeName.toLowerCase().includes(needle) ||
-        b.origin.toLowerCase().includes(needle) ||
-        b.destination.toLowerCase().includes(needle) ||
-        b.nextStop.toLowerCase().includes(needle) ||
-        b.stops.some((s) => s.name.toLowerCase().includes(needle))
+        matchesTransitQuery(b.routeNumber, trimmed) ||
+        matchesTransitQuery(b.routeName, trimmed) ||
+        matchesTransitQuery(b.origin, trimmed) ||
+        matchesTransitQuery(b.destination, trimmed) ||
+        matchesTransitQuery(b.nextStop, trimmed) ||
+        b.stops.some((s) => matchesTransitQuery(s.name, trimmed))
     )
-    .slice(0, 5);
+    .slice(0, 8);
 
   const stopMap = new Map<string, StopSuggestion>();
   for (const bus of fallbackBuses) {
     for (const s of bus.stops) {
-      if (s.name.toLowerCase().includes(needle) && !stopMap.has(s.name)) {
+      if (matchesTransitQuery(s.name, trimmed) && !stopMap.has(s.name)) {
         stopMap.set(s.name, { id: s.id, name: s.name, lat: s.lat, lng: s.lng });
       }
     }
   }
 
+  const stops = Array.from(stopMap.values()).slice(0, 8);
+  const serviceStatus =
+    matchedBuses.length > 0 ? "live" : "no_live_bus_now";
+  const statusMessage =
+    matchedBuses.length > 0
+      ? null
+      : "No live GPS buses right now — check morning/peak hours or nearby stops";
+
   return {
     buses: matchedBuses,
-    stops: Array.from(stopMap.values()).slice(0, 5),
+    stops,
+    liveBuses: matchedBuses,
+    scheduledRoutes: [],
+    serviceStatus,
+    statusMessage,
+    nextBusLabel: statusMessage,
   };
 }
 
 export async function fetchAnalyticsOverview(
-  fallbackBuses: BusTelemetry[] = INITIAL_BUSES
+  fallbackBuses: BusTelemetry[] = []
 ): Promise<AnalyticsOverview> {
   try {
     const res = await fetchWithTimeout(
@@ -315,6 +479,212 @@ export async function retrainDelayModel(): Promise<RetrainResult | null> {
   return null;
 }
 
+function approxKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const r = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLng / 2) ** 2;
+  return 2 * r * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export async function fetchBusStopsTimeline(
+  busId: string,
+  fallbackBus?: BusTelemetry
+): Promise<BusStopsTimelineResponse | null> {
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE_URL}/api/v1/buses/${encodeURIComponent(busId)}/stops`,
+      {},
+      6000
+    );
+    if (res.ok) {
+      return (await res.json()) as BusStopsTimelineResponse;
+    }
+  } catch {
+    // Fallback cleanly to local bus stops synthesis
+  }
+
+  if (!fallbackBus) {
+    return {
+      busId,
+      routeNumber: busId,
+      routeName: `TGSRTC ${busId}`,
+      source: "synthesized",
+      status: "trip_ended",
+      statusMessage: "Trip Ended / Bus No Longer Broadcasting Live GPS",
+      gpsAgeSeconds: null,
+      isBusStopped: false,
+      currentStopIndex: 0,
+      progressRatio: 0,
+      mlPredictedDelayMins: 0,
+      stops: [],
+    };
+  }
+
+  const stops =
+    fallbackBus.stops.length > 0
+      ? fallbackBus.stops
+      : [
+          {
+            id: `${fallbackBus.id}-next`,
+            name: fallbackBus.nextStop,
+            lat: fallbackBus.lat,
+            lng: fallbackBus.lng,
+            etaMinutes: fallbackBus.etaMinutes,
+          },
+        ];
+
+  const distances = stops.map((s) =>
+    approxKm(fallbackBus.lat, fallbackBus.lng, s.lat, s.lng)
+  );
+  const currentIdx = distances.reduce(
+    (best, d, i) => (d < distances[best] ? i : best),
+    0
+  );
+  const speed = fallbackBus.speedKmh >= 5 ? fallbackBus.speedKmh : 22;
+
+  const items: BusStopTimelineItem[] = stops.map((s, idx) => {
+    const dist = idx < currentIdx ? 0 : Number(distances[idx].toFixed(2));
+    const eta =
+      idx < currentIdx
+        ? 0
+        : s.etaMinutes ?? Math.max(1, Math.round((dist / speed) * 60));
+    return {
+      id: s.id,
+      name: s.name,
+      lat: s.lat,
+      lng: s.lng,
+      sequence: idx + 1,
+      status:
+        idx < currentIdx ? "passed" : idx === currentIdx ? "current" : "upcoming",
+      distanceKm: dist,
+      etaMinutes: eta,
+    };
+  });
+
+  return {
+    busId: fallbackBus.id,
+    routeNumber: fallbackBus.routeNumber,
+    routeName: fallbackBus.routeName,
+    source: "synthesized",
+    currentStopIndex: currentIdx,
+    progressRatio: currentIdx,
+    mlPredictedDelayMins: fallbackBus.mlPredictedDelayMins ?? fallbackBus.delayMinutes,
+    stops: items,
+  };
+}
+
+export async function searchPlannerStops(
+  query: string,
+  fallbackBuses: BusTelemetry[] = []
+): Promise<StopSuggestion[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  try {
+    const res = await fetchWithTimeout(
+      `${API_BASE_URL}/api/v1/stops/search?q=${encodeURIComponent(trimmed)}&limit=8`
+    );
+    if (res.ok) {
+      return (await res.json()) as StopSuggestion[];
+    }
+  } catch {
+    // Fallback cleanly to stops inside active buses
+  }
+
+  const seen = new Map<string, StopSuggestion>();
+  for (const bus of fallbackBuses) {
+    for (const st of bus.stops) {
+      if (matchesTransitQuery(st.name, trimmed) && !seen.has(st.name)) {
+        seen.set(st.name, { id: st.id, name: st.name, lat: st.lat, lng: st.lng });
+      }
+    }
+  }
+  return Array.from(seen.values()).slice(0, 8);
+}
+
+export async function planAtoBTrip(
+  fromQuery: string,
+  toQuery: string,
+  fallbackBuses: BusTelemetry[] = [],
+  fromLat?: number,
+  fromLon?: number
+): Promise<TripPlanResponse> {
+  const fromClean = fromQuery.trim();
+  const toClean = toQuery.trim();
+  if (!fromClean || !toClean) {
+    return { fromQuery: fromClean, toQuery: toClean, results: [] };
+  }
+
+  try {
+    const params = new URLSearchParams({
+      from: fromClean,
+      to: toClean,
+    });
+    if (typeof fromLat === "number" && typeof fromLon === "number") {
+      params.set("from_lat", String(fromLat));
+      params.set("from_lon", String(fromLon));
+    }
+    const res = await fetchWithTimeout(
+      `${API_BASE_URL}/api/v1/plan?${params.toString()}`,
+      {},
+      8000
+    );
+    if (res.ok) {
+      return (await res.json()) as TripPlanResponse;
+    }
+  } catch {
+    // Local fallback below
+  }
+
+  const results: TripPlanBusResult[] = [];
+
+  for (const bus of fallbackBuses) {
+    const oIdx = bus.stops.findIndex((s) => matchesTransitQuery(s.name, fromClean));
+    const dIdx = bus.stops.findIndex(
+      (s, i) => i > oIdx && matchesTransitQuery(s.name, toClean)
+    );
+    if (oIdx >= 0 && dIdx > oIdx) {
+      const oStop = bus.stops[oIdx];
+      const dStop = bus.stops[dIdx];
+      const distOrig = approxKm(bus.lat, bus.lng, oStop.lat, oStop.lng);
+      const distTrip = approxKm(oStop.lat, oStop.lng, dStop.lat, dStop.lng) * 1.25;
+      const spd = bus.speedKmh >= 10 ? bus.speedKmh : 22;
+      results.push({
+        busId: bus.id,
+        routeNumber: bus.routeNumber,
+        routeShortName: bus.routeNumber,
+        routeName: bus.routeName,
+        currentStop: bus.nextStop,
+        originStopName: oStop.name,
+        destinationStopName: dStop.name,
+        etaToOriginMins: Math.max(1, Math.round((distOrig / spd) * 60)),
+        estimatedTripMins: Math.max(4, Math.round((distTrip / spd) * 60)),
+        mlPredictedDelayMins: bus.mlPredictedDelayMins ?? bus.delayMinutes,
+        congestionLevel: bus.congestionLevel ?? "Moderate",
+        speedKmh: bus.speedKmh,
+        motionState: bus.motionState ?? "moving",
+        severity: bus.severity,
+        matchSource: "corridor_match",
+      });
+    }
+  }
+
+  results.sort((a, b) => a.etaToOriginMins - b.etaToOriginMins);
+  return {
+    fromQuery: fromClean,
+    toQuery: toClean,
+    results,
+    directBuses: results,
+    liveBuses: results,
+    transferOptions: [],
+  };
+}
+
 /**
  * Subscribe to live WebSocket bus updates from FastAPI (`WS /ws/live-buses`).
  * Calls `onFallback` if WebSocket cannot connect so local simulation seamlessly takes over.
@@ -348,10 +718,9 @@ export function subscribeLiveBuses(
         };
         if (
           msg.type === "live_buses" &&
-          Array.isArray(msg.buses) &&
-          msg.buses.length > 0
+          Array.isArray(msg.buses)
         ) {
-          onBuses(msg.buses, msg.source ?? "simulator");
+          onBuses(msg.buses, msg.source ?? "live_tgsrtc");
         }
       } catch {
         // Ignore malformed WS frame

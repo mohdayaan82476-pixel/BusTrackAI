@@ -1,32 +1,45 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
 import {
-  AlertTriangle,
-  BarChart3,
-  Bell,
+  AlertCircle,
   Bus,
-  Layers,
-  LocateFixed,
+  CalendarClock,
+  CornerUpRight,
+  Expand,
+  Loader2,
   MapPin,
-  Menu,
   Mic,
+  Plane,
+  RefreshCw,
   Search,
   X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useTransit } from "@/context/TransitContext";
 import { HYDERABAD_CENTER } from "@/lib/mockTransitData";
-import { searchTransit } from "@/lib/api";
+import { matchesTransitQuery, searchTransit } from "@/lib/api";
+import {
+  classifyTransitCategory,
+  formatRouteTitle,
+  formatStopName,
+} from "@/lib/formatTransit";
 import {
   BusTelemetry,
+  JourneyOption,
+  LatLng,
   SearchSuggestionsResponse,
+  ServiceFilterChip,
   StopSuggestion,
 } from "@/types/transit";
 import { SmartBusMap } from "@/components/map/SmartBusMap";
+import { BusCard, BusCardSkeleton } from "@/components/home/BusCard";
 import { NearbyBusesSheet } from "@/components/home/NearbyBusesSheet";
+import { ScheduledFallbackCard } from "@/components/home/ScheduledFallbackCard";
+import { ServiceFilterChips } from "@/components/home/ServiceFilterChips";
 import { BottomNav, HomeTab } from "@/components/nav/BottomNav";
+import { SmartBusLogo } from "@/components/nav/SmartBusLogo";
+import { InlineBusDetailView } from "@/components/bus/InlineBusDetailView";
 import {
   FavoritesTabView,
   RoutesTabView,
@@ -34,30 +47,32 @@ import {
 } from "@/components/home/TabViews";
 import { ReportIssueModal } from "@/components/modals/ReportIssueModal";
 import { NotificationsDrawer } from "@/components/modals/NotificationsDrawer";
+import { TripPlannerPanel } from "@/components/planner/TripPlannerPanel";
 import { VoiceAssistantOverlay } from "@/components/voice/VoiceAssistantOverlay";
 
-const POPULAR_STOPS: StopSuggestion[] = [
-  { id: "pop-ameerpet", name: "Ameerpet", lat: 17.4375, lng: 78.4483 },
-  { id: "pop-secbad", name: "Secunderabad", lat: 17.4399, lng: 78.5011 },
-  { id: "pop-gachibowli", name: "Gachibowli", lat: 17.4401, lng: 78.3489 },
-  { id: "pop-kphb", name: "KPHB Colony", lat: 17.4948, lng: 78.3821 },
-  { id: "pop-charminar", name: "Charminar", lat: 17.3616, lng: 78.4747 },
-  { id: "pop-mehdipatnam", name: "Mehdipatnam", lat: 17.3958, lng: 78.4312 },
-];
-
 export default function HomePage() {
-  const router = useRouter();
   const {
     buses,
+    pushpakBuses,
+    activeFilter,
+    setActiveFilter,
+    isNightServiceIST,
+    loadingLiveFeed,
+    feedError,
+    retryLiveFeed,
     selectedBusId,
     setSelectedBusId,
+    pinnedBus,
+    pinBus,
+    clearPinnedBus,
+    setListScrollFrozen,
+    resortBusList,
     setVoiceOpen,
-    settings,
-    reports,
-    notifiedBusIds,
     refreshNearbyAt,
-    ensureBusInList,
   } = useTransit();
+
+  const busesRef = useRef(buses);
+  busesRef.current = buses;
 
   const [activeTab, setActiveTab] = useState<HomeTab>("map");
   const [searchQuery, setSearchQuery] = useState("");
@@ -66,22 +81,52 @@ export default function HomePage() {
   const [suggestions, setSuggestions] = useState<SearchSuggestionsResponse>({
     buses: [],
     stops: [],
+    liveBuses: [],
+    scheduledRoutes: [],
+    serviceStatus: "live",
   });
+  const [offlineSearchState, setOfflineSearchState] = useState<{
+    query: string;
+    response: SearchSuggestionsResponse;
+  } | null>(null);
+
+  // Selected Bus or Scheduled Route Detail Panel state (preserves list scroll position on Back)
+  const [detailMode, setDetailMode] = useState<"live" | "scheduled" | null>(null);
+  const [detailRouteId, setDetailRouteId] = useState<string | null>(null);
+  const [scheduledMapBus, setScheduledMapBus] = useState<BusTelemetry | null>(null);
+
+  // Journey Planner overlay + map pick state
+  const [plannerOpen, setPlannerOpen] = useState(false);
+  const [plannerDestStop, setPlannerDestStop] = useState<StopSuggestion | null>(
+    null
+  );
+  const [activeJourney, setActiveJourney] = useState<JourneyOption | null>(null);
+  const [mapPickMode, setMapPickMode] = useState(false);
+  const [pickedMapCoord, setPickedMapCoord] = useState<LatLng | null>(null);
+
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const desktopListRef = useRef<HTMLDivElement | null>(null);
+  const savedDesktopScrollRef = useRef<number>(0);
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [mapCenter, setMapCenter] = useState(HYDERABAD_CENTER);
   const [mapZoom, setMapZoom] = useState(12.2);
   const [recenterNonce, setRecenterNonce] = useState(0);
-  const [showTraffic, setShowTraffic] = useState(true);
   const [reportOpen, setReportOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [menuToast, setMenuToast] = useState<string | null>(null);
-  const [menuOpen, setMenuOpen] = useState(false);
 
-  // Debounced live search suggestions from FastAPI /api/v1/search (with local fallback)
+  // Debounced city-wide search across live TGSRTC buses + real GTFS stops + IST schedules
   useEffect(() => {
     const q = searchQuery.trim();
     if (!q) {
-      setSuggestions({ buses: [], stops: [] });
+      setSuggestions({
+        buses: [],
+        stops: [],
+        liveBuses: [],
+        scheduledRoutes: [],
+        serviceStatus: "live",
+      });
       setSearching(false);
       return;
     }
@@ -89,7 +134,7 @@ export default function HomePage() {
     let cancelled = false;
     setSearching(true);
     const timer = setTimeout(() => {
-      void searchTransit(q, buses).then((res) => {
+      void searchTransit(q, busesRef.current).then((res) => {
         if (!cancelled) {
           setSuggestions(res);
           setSearching(false);
@@ -101,72 +146,233 @@ export default function HomePage() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [searchQuery, buses]);
+  }, [searchQuery]);
 
-  // Close suggestions dropdown on outside click
+  // Restore desktop list scroll position when closing inline Bus Detail view
   useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (
-        searchBoxRef.current &&
-        !searchBoxRef.current.contains(e.target as Node)
-      ) {
-        setSearchFocused(false);
-      }
+    if (detailMode === null && desktopListRef.current && savedDesktopScrollRef.current > 0) {
+      const top = savedDesktopScrollRef.current;
+      requestAnimationFrame(() => {
+        if (desktopListRef.current) desktopListRef.current.scrollTop = top;
+      });
+    }
+  }, [detailMode]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
     };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const handleSelectBusSuggestion = (bus: BusTelemetry) => {
-    ensureBusInList(bus);
-    setMapCenter({ lat: bus.lat, lng: bus.lng });
-    setMapZoom(13.4);
-    setRecenterNonce((n) => n + 1);
-    setSearchQuery("");
-    setSearchFocused(false);
-    setMenuToast(`Tracking Route ${bus.routeNumber}`);
-    setTimeout(() => setMenuToast(null), 2200);
+  const handleDesktopListScroll = () => {
+    if (desktopListRef.current) {
+      savedDesktopScrollRef.current = desktopListRef.current.scrollTop;
+    }
+    setListScrollFrozen(true);
+    if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = setTimeout(() => {
+      setListScrollFrozen(false);
+    }, 800);
   };
 
-  const handleSelectStopSuggestion = async (stop: StopSuggestion) => {
+  // Open live bus detail cleanly inside panel/sheet + pan/zoom map
+  const handleSelectBus = useCallback(
+    (bus: BusTelemetry) => {
+      if (desktopListRef.current && detailMode === null) {
+        savedDesktopScrollRef.current = desktopListRef.current.scrollTop;
+      }
+      if (pinnedBus && pinnedBus.id !== bus.id) {
+        clearPinnedBus();
+      }
+      setScheduledMapBus(null);
+      setActiveJourney(null);
+      setSelectedBusId(bus.id);
+      setDetailMode("live");
+      setDetailRouteId(null);
+      setSearchFocused(false);
+      setPlannerOpen(false);
+      setActiveTab("map");
+      setMapCenter({ lat: bus.lat, lng: bus.lng });
+      setMapZoom(13.6);
+      setRecenterNonce((n) => n + 1);
+    },
+    [pinnedBus, clearPinnedBus, setSelectedBusId, detailMode]
+  );
+
+  const handleSelectLiveSearchBus = (bus: BusTelemetry) => {
+    pinBus(bus);
+    setOfflineSearchState(null);
+    setSearchFocused(false);
+    setSearchQuery("");
+    setScheduledMapBus(null);
+    setActiveJourney(null);
+    setDetailMode("live");
+    setDetailRouteId(null);
+    setPlannerOpen(false);
+    setActiveTab("map");
+    setMapCenter({ lat: bus.lat, lng: bus.lng });
+    setMapZoom(13.6);
+    setRecenterNonce((n) => n + 1);
+  };
+
+  const handleOpenScheduledRoute = useCallback((routeIdOrNumber: string) => {
+    if (desktopListRef.current && detailMode === null) {
+      savedDesktopScrollRef.current = desktopListRef.current.scrollTop;
+    }
+    setSearchFocused(false);
+    setPlannerOpen(false);
+    setActiveJourney(null);
+    setDetailMode("scheduled");
+    setDetailRouteId(routeIdOrNumber);
+    setActiveTab("map");
+  }, [detailMode]);
+
+  // BUG 3 #11 & #12: Picking a GTFS stop suggestion sets it as Destination & opens Journey Planner
+  const handlePickDestinationStop = (stop: StopSuggestion) => {
+    setPlannerDestStop(stop);
+    setPlannerOpen(true);
+    setSearchFocused(false);
+    setSearchQuery("");
+    setDetailMode(null);
+    setScheduledMapBus(null);
     setMapCenter({ lat: stop.lat, lng: stop.lng });
     setMapZoom(13.2);
     setRecenterNonce((n) => n + 1);
-    setSearchQuery("");
-    setSearchFocused(false);
-    setMenuToast(`Showing buses near ${stop.name}`);
-    setTimeout(() => setMenuToast(null), 2400);
-    await refreshNearbyAt(stop.lat, stop.lng);
   };
 
+  const handleCloseDetail = () => {
+    setDetailMode(null);
+    setDetailRouteId(null);
+    setScheduledMapBus(null);
+    setSelectedBusId(null);
+    if (pinnedBus) clearPinnedBus();
+  };
+
+  const handleResetToNearby = () => {
+    setSearchQuery("");
+    setSearchFocused(false);
+    setOfflineSearchState(null);
+    clearPinnedBus();
+    setDetailMode(null);
+    setScheduledMapBus(null);
+    setActiveJourney(null);
+    resortBusList();
+    setMapCenter(HYDERABAD_CENTER);
+    setMapZoom(12.2);
+    setRecenterNonce((n) => n + 1);
+  };
+
+  const handleExpandSearchArea = async () => {
+    await refreshNearbyAt(HYDERABAD_CENTER.lat, HYDERABAD_CENTER.lng, 18);
+    setMapCenter(HYDERABAD_CENTER);
+    setMapZoom(11.4);
+    setRecenterNonce((n) => n + 1);
+  };
+
+  const handleViewMorningSchedule = async () => {
+    setSearching(true);
+    const res = await searchTransit("Ameerpet", busesRef.current);
+    setSearching(false);
+    setOfflineSearchState({
+      query: "Next Scheduled Morning Buses",
+      response: res,
+    });
+    setSearchFocused(false);
+  };
+
+  const pushpakPool = useMemo(() => {
+    const map = new Map<string, BusTelemetry>();
+    for (const b of pushpakBuses) map.set(b.id, b);
+    for (const b of buses) {
+      if (classifyTransitCategory(b) === "pushpak" && !map.has(b.id)) {
+        map.set(b.id, b);
+      }
+    }
+    return Array.from(map.values());
+  }, [buses, pushpakBuses]);
+
+  const cityBuses = useMemo(
+    () => buses.filter((b) => classifyTransitCategory(b) === "city"),
+    [buses]
+  );
+
+  const intercityBuses = useMemo(
+    () => buses.filter((b) => classifyTransitCategory(b) === "intercity"),
+    [buses]
+  );
+
+  const filterCounts = useMemo(
+    () => ({
+      city: cityBuses.length,
+      pushpak: pushpakPool.length,
+      intercity: intercityBuses.length,
+    }),
+    [cityBuses.length, pushpakPool.length, intercityBuses.length]
+  );
+
+  const handleSelectFilter = useCallback(
+    (nextFilter: ServiceFilterChip) => {
+      setActiveFilter(nextFilter);
+      setOfflineSearchState(null);
+      setDetailMode(null);
+      resortBusList();
+      if (nextFilter === "pushpak" && pushpakPool.length > 0) {
+        const firstPushpak = pushpakPool[0];
+        setMapCenter({ lat: firstPushpak.lat, lng: firstPushpak.lng });
+        setMapZoom(11.8);
+        setRecenterNonce((n) => n + 1);
+      } else if (nextFilter === "city" && cityBuses.length > 0) {
+        setMapCenter(HYDERABAD_CENTER);
+        setMapZoom(12.2);
+        setRecenterNonce((n) => n + 1);
+      }
+    },
+    [cityBuses.length, pushpakPool, setActiveFilter, resortBusList]
+  );
+
   const filteredBuses = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return buses;
-    return buses.filter(
-      (b) =>
-        b.routeNumber.toLowerCase().includes(q) ||
-        b.routeName.toLowerCase().includes(q) ||
-        b.origin.toLowerCase().includes(q) ||
-        b.destination.toLowerCase().includes(q) ||
-        b.nextStop.toLowerCase().includes(q) ||
-        b.stops.some((s) => s.name.toLowerCase().includes(q))
-    );
-  }, [buses, searchQuery]);
+    const basePool =
+      activeFilter === "pushpak"
+        ? pushpakPool
+        : activeFilter === "intercity"
+          ? intercityBuses
+          : cityBuses;
 
-  const handleSelectBus = useCallback(
-    (bus: BusTelemetry) => setSelectedBusId(bus.id),
-    [setSelectedBusId]
-  );
+    const q = searchQuery.trim();
+    const matched = q
+      ? basePool.filter(
+          (b) =>
+            matchesTransitQuery(b.routeNumber, q) ||
+            matchesTransitQuery(b.routeName, q) ||
+            matchesTransitQuery(b.origin, q) ||
+            matchesTransitQuery(b.destination, q) ||
+            matchesTransitQuery(b.nextStop, q) ||
+            b.stops.some((s) => matchesTransitQuery(s.name, q))
+        )
+      : basePool;
+    if (pinnedBus && !matched.some((b) => b.id === pinnedBus.id)) {
+      return [pinnedBus, ...matched];
+    }
+    return matched;
+  }, [
+    activeFilter,
+    cityBuses,
+    intercityBuses,
+    pushpakPool,
+    searchQuery,
+    pinnedBus,
+  ]);
 
-  const selectedBus = useMemo(
-    () =>
+  const selectedBus = useMemo(() => {
+    if (detailMode === "scheduled" && scheduledMapBus) return scheduledMapBus;
+    return (
       filteredBuses.find((b) => b.id === selectedBusId) ??
-      filteredBuses[0] ??
-      null,
-    [filteredBuses, selectedBusId]
-  );
+      pinnedBus ??
+      null
+    );
+  }, [detailMode, scheduledMapBus, filteredBuses, selectedBusId, pinnedBus]);
 
-  const handleRecenterGPS = () => {
+  const handleRecenterGPS = useCallback(() => {
     if (typeof navigator !== "undefined" && "geolocation" in navigator) {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
@@ -176,14 +382,14 @@ export default function HomePage() {
           });
           setMapZoom(13.2);
           setRecenterNonce((n) => n + 1);
-          setMenuToast("Centered on your GPS location");
+          setMenuToast("Centered on your location");
           setTimeout(() => setMenuToast(null), 2200);
         },
         () => {
           setMapCenter(HYDERABAD_CENTER);
           setMapZoom(12.2);
           setRecenterNonce((n) => n + 1);
-          setMenuToast("Centered on Hyderabad Metro Corridor");
+          setMenuToast("Centered on Hyderabad");
           setTimeout(() => setMenuToast(null), 2200);
         },
         { timeout: 3000 }
@@ -193,302 +399,556 @@ export default function HomePage() {
       setMapZoom(12.2);
       setRecenterNonce((n) => n + 1);
     }
-  };
+  }, []);
 
-  const hasUnreadBell = reports.length > 0 || notifiedBusIds.length > 0;
+  const liveMatches = suggestions.liveBuses ?? suggestions.buses;
+  const schedRoutes = suggestions.scheduledRoutes ?? [];
+  const showFullSearchResults = searchFocused && Boolean(searchQuery.trim());
 
-  return (
-    <div className="relative flex h-full w-full flex-col overflow-hidden bg-[#121212]">
-      {/* Top Bar */}
-      <header className="z-30 flex shrink-0 items-center justify-between border-b border-[#2C2C2E] bg-[#121212] px-4 py-3">
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => setMenuOpen((prev) => !prev)}
-            aria-label="Open corridor menu"
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-white hover:bg-[#1C1C1E]"
-          >
-            <Menu className="h-5 w-5" />
-          </button>
-          <span className="text-[17px] font-bold tracking-tight text-white">
-            SmartBus AI
-          </span>
+  const renderFullHeightSearchBody = () => {
+    if (searching) {
+      return (
+        <div className="flex items-center gap-2 p-4 text-[13px] text-muted">
+          <Loader2 className="h-4 w-4 animate-spin text-brand" />
+          <span>Searching GTFS stops and buses...</span>
         </div>
+      );
+    }
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => router.push("/analytics")}
-            aria-label="Open Transit Analytics"
-            title="Transit Analytics"
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-[#10B981] hover:bg-[#1C1C1E]"
-          >
-            <BarChart3 className="h-5 w-5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setNotifOpen(true)}
-            aria-label="Open live notifications"
-            className="relative flex h-9 w-9 items-center justify-center rounded-lg text-white hover:bg-[#1C1C1E]"
-          >
-            <Bell className="h-5 w-5" />
-            {hasUnreadBell && (
-              <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-[#10B981]" />
-            )}
-          </button>
-        </div>
-      </header>
-
-      {/* Quick Corridor Menu Dropdown */}
-      <AnimatePresence>
-        {menuOpen && (
-          <motion.div
-            initial={{ opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            className="absolute left-4 top-14 z-40 w-60 rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] p-2 shadow-xl"
-          >
-            <p className="px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-[#A1A1AA]">
-              Hyderabad Corridors
+    return (
+      <div className="space-y-4">
+        {/* Real GTFS Stops (pick destination -> triggers Journey Planner) */}
+        {suggestions.stops.length > 0 && (
+          <div className="space-y-1">
+            <p className="px-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+              Hyderabad Stops (Set Destination)
             </p>
-            {[
-              { label: "All Active Buses", query: "" },
-              { label: "IT Corridor (218 / 10H)", query: "Gachibowli" },
-              { label: "KPHB / JNTU (5A)", query: "KPHB" },
-              { label: "Old City (45)", query: "Charminar" },
-            ].map((item) => (
+            {suggestions.stops.map((stop) => (
               <button
-                key={item.label}
+                key={`sug-stop-${stop.id}`}
                 type="button"
-                onClick={() => {
-                  setSearchQuery(item.query);
-                  setActiveTab("map");
-                  setMenuOpen(false);
-                }}
-                className="w-full rounded-lg px-2.5 py-2 text-left text-xs font-medium text-white hover:bg-[#2C2C2E]"
+                onClick={() => handlePickDestinationStop(stop)}
+                className="flex min-h-[52px] w-full items-start justify-between gap-2 rounded-card border border-line bg-canvas px-3 py-2.5 text-left transition-colors hover:bg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
               >
-                {item.label}
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
+                  <div className="min-w-0">
+                    <p className="truncate text-[14px] font-semibold text-ink">
+                      {formatStopName(stop.name)}
+                    </p>
+                    <p className="truncate text-[12px] text-muted">
+                      {stop.area ? formatStopName(stop.area) : "Hyderabad"}
+                    </p>
+                  </div>
+                </div>
+                {stop.routes && stop.routes.length > 0 && (
+                  <div className="flex shrink-0 flex-wrap justify-end gap-1 max-w-[130px]">
+                    {stop.routes.slice(0, 3).map((r) => (
+                      <span
+                        key={`${stop.id}-${r}`}
+                        className="rounded-chip bg-surface border border-line px-1.5 py-0.5 text-[11px] font-semibold text-ink tabular-nums"
+                      >
+                        {r}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </button>
             ))}
-          </motion.div>
+          </div>
         )}
-      </AnimatePresence>
 
-      {/* Main Content Area */}
-      {activeTab === "map" && (
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* Interactive Dark-Mode Google Map */}
-          <div className="relative min-h-0 flex-1 overflow-hidden bg-[#121212]">
+        {/* Live Matching Buses */}
+        {liveMatches.length > 0 && (
+          <div className="space-y-1.5">
+            <p className="px-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+              Live Buses
+            </p>
+            {liveMatches.map((bus) => {
+              const { title } = formatRouteTitle(
+                bus.routeName,
+                bus.origin,
+                bus.destination
+              );
+              return (
+                <button
+                  key={`sug-bus-${bus.id}`}
+                  type="button"
+                  onClick={() => handleSelectLiveSearchBus(bus)}
+                  className="flex min-h-[52px] w-full items-center gap-3 rounded-card border border-line bg-canvas px-3 py-2.5 text-left transition-colors hover:bg-subtle active:bg-brand-tint focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                >
+                  <span className="flex h-8 w-[56px] shrink-0 items-center justify-center rounded-chip bg-brand px-1.5 text-[14px] font-bold text-white tabular-nums">
+                    <span className="truncate">{bus.routeNumber || "BUS"}</span>
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[14px] font-semibold text-ink">
+                      {title}
+                    </p>
+                    <p className="truncate text-[12px] text-muted tabular-nums">
+                      Next: {formatStopName(bus.nextStop)} · {bus.etaMinutes} min
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Clickable Scheduled Routes */}
+        {schedRoutes.length > 0 && (
+          <div className="space-y-1.5">
+            <p className="px-1 text-[11px] font-semibold uppercase tracking-wide text-muted">
+              Scheduled Routes
+            </p>
+            {schedRoutes.map((sr) => {
+              const { title } = formatRouteTitle(
+                sr.routeName,
+                sr.origin,
+                sr.destination
+              );
+              return (
+                <button
+                  key={`sug-sched-${sr.routeNumber}-${sr.stopName ?? ""}`}
+                  type="button"
+                  onClick={() =>
+                    handleOpenScheduledRoute(sr.routeId || sr.routeNumber)
+                  }
+                  className="flex min-h-[52px] w-full items-center gap-3 rounded-card border border-line bg-canvas px-3 py-2.5 text-left transition-colors hover:bg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+                >
+                  <span className="flex h-8 w-[56px] shrink-0 items-center justify-center rounded-chip border border-line bg-surface px-1.5 text-[13px] font-bold text-ink tabular-nums">
+                    <Bus className="mr-1 h-3 w-3 text-brand" />
+                    <span className="truncate">{sr.routeNumber}</span>
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[13px] font-semibold text-ink">
+                      {title}
+                    </p>
+                    <p className="truncate text-[12px] text-muted tabular-nums">
+                      Scheduled · {sr.nextBusLabel}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {suggestions.stops.length === 0 &&
+          liveMatches.length === 0 &&
+          schedRoutes.length === 0 && (
+            <ScheduledFallbackCard
+              queryLabel={searchQuery.trim()}
+              serviceStatus={suggestions.serviceStatus}
+              statusMessage={suggestions.statusMessage}
+              nextBusLabel={suggestions.nextBusLabel}
+              scheduledRoutes={schedRoutes}
+              onSelectScheduledRoute={handleOpenScheduledRoute}
+              onBackToNearby={handleResetToNearby}
+            />
+          )}
+      </div>
+    );
+  };
+
+  return (
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-canvas">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+        {/* Desktop Slim Vertical Left Icon Rail */}
+        <BottomNav
+          variant="desktop-rail"
+          activeTab={activeTab}
+          onChangeTab={(tab) => {
+            setActiveTab(tab);
+            setSearchFocused(false);
+          }}
+        />
+
+        {/* Desktop 380px Left Panel */}
+        <aside className="hidden md:flex md:w-[380px] md:shrink-0 md:flex-col md:border-r md:border-line md:bg-surface md:min-h-0 md:overflow-hidden">
+          {/* Minimal Header: Logo mark + name ONLY */}
+          <div className="flex shrink-0 items-center gap-2.5 border-b border-line px-4 py-3.5">
+            <SmartBusLogo size="md" />
+            <h1 className="text-[18px] font-bold tracking-tight text-ink">
+              SmartBus
+            </h1>
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {activeTab === "map" && (
+              <>
+                {showFullSearchResults ? (
+                  <div className="thin-scrollbar min-h-0 flex-1 overflow-y-auto p-4">
+                    <div className="mb-3 flex items-center justify-between">
+                      <span className="text-[12px] font-semibold text-muted">
+                        Results for &ldquo;{searchQuery.trim()}&rdquo;
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSearchFocused(false)}
+                        className="text-[12px] font-semibold text-brand hover:underline"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    {renderFullHeightSearchBody()}
+                  </div>
+                ) : plannerOpen ? (
+                  <div className="thin-scrollbar min-h-0 flex-1 overflow-y-auto p-3.5">
+                    <TripPlannerPanel
+                      initialDestination={plannerDestStop}
+                      activeJourneyId={activeJourney?.id ?? null}
+                      onSelectJourney={(j) => setActiveJourney(j)}
+                      onSelectBusId={(bid) => {
+                        setSelectedBusId(bid);
+                        setDetailMode("live");
+                        setPlannerOpen(false);
+                      }}
+                      onSelectScheduledRoute={(rid) =>
+                        handleOpenScheduledRoute(rid)
+                      }
+                      onRequestMapPick={() => {
+                        setMapPickMode(true);
+                        setMenuToast("Tap map to choose boarding point");
+                      }}
+                      pickedMapCoord={pickedMapCoord}
+                      onClose={() => {
+                        setPlannerOpen(false);
+                        setActiveJourney(null);
+                      }}
+                    />
+                  </div>
+                ) : detailMode ? (
+                  <InlineBusDetailView
+                    mode={detailMode}
+                    busId={selectedBusId ?? undefined}
+                    routeIdOrNumber={detailRouteId ?? undefined}
+                    onBack={handleCloseDetail}
+                    onRoutePathReady={(schedBus) => {
+                      setScheduledMapBus(schedBus);
+                      setMapCenter({ lat: schedBus.lat, lng: schedBus.lng });
+                      setMapZoom(12.6);
+                      setRecenterNonce((n) => n + 1);
+                    }}
+                  />
+                ) : (
+                  <>
+                    <div className="shrink-0 border-b border-line px-4 py-2.5">
+                      <ServiceFilterChips
+                        activeFilter={activeFilter}
+                        onSelectFilter={handleSelectFilter}
+                        counts={filterCounts}
+                      />
+                    </div>
+
+                    <div
+                      ref={desktopListRef}
+                      onScroll={handleDesktopListScroll}
+                      className="thin-scrollbar min-h-0 flex-1 space-y-2 overflow-y-auto p-4"
+                    >
+                      {offlineSearchState && (
+                        <ScheduledFallbackCard
+                          queryLabel={offlineSearchState.query}
+                          serviceStatus={offlineSearchState.response.serviceStatus}
+                          statusMessage={offlineSearchState.response.statusMessage}
+                          nextBusLabel={offlineSearchState.response.nextBusLabel}
+                          scheduledRoutes={offlineSearchState.response.scheduledRoutes}
+                          onSelectScheduledRoute={handleOpenScheduledRoute}
+                          onBackToNearby={handleResetToNearby}
+                        />
+                      )}
+
+                      <div className="flex items-center justify-between gap-2 px-0.5 pb-0.5">
+                        <h2 className="truncate text-[13px] font-semibold text-muted tabular-nums">
+                          {filteredBuses.length}{" "}
+                          {filteredBuses.length === 1 ? "bus" : "buses"} nearby
+                        </h2>
+                        <button
+                          type="button"
+                          onClick={resortBusList}
+                          title="Sort by ETA"
+                          className="inline-flex min-h-[32px] items-center gap-1 rounded-chip px-2 text-[12px] font-semibold text-muted hover:bg-subtle hover:text-ink"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          <span>Refresh</span>
+                        </button>
+                      </div>
+
+                      {loadingLiveFeed && filteredBuses.length === 0 ? (
+                        <div className="space-y-2">
+                          <BusCardSkeleton />
+                          <BusCardSkeleton />
+                          <BusCardSkeleton />
+                          <BusCardSkeleton />
+                        </div>
+                      ) : feedError && filteredBuses.length === 0 ? (
+                        <div className="rounded-card border border-line bg-canvas p-5 text-center">
+                          <AlertCircle className="mx-auto mb-2 h-6 w-6 text-heavy" />
+                          <p className="text-[14px] font-semibold text-ink">
+                            Unable to reach live transit feed
+                          </p>
+                          <p className="mt-1 text-[12px] text-muted">
+                            Check your connection and retry loading live TGSRTC buses.
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => void retryLiveFeed()}
+                            className="mt-3 inline-flex min-h-[44px] items-center justify-center gap-2 rounded-card bg-brand px-4 py-2 text-[13px] font-semibold text-white hover:bg-brand-hover"
+                          >
+                            <RefreshCw className="h-4 w-4" />
+                            <span>Retry</span>
+                          </button>
+                        </div>
+                      ) : filteredBuses.length === 0 && !offlineSearchState ? (
+                        <div className="rounded-card border border-line bg-canvas p-5 text-center">
+                          <p className="text-[14px] font-semibold text-ink">
+                            No buses nearby. Try a wider area
+                          </p>
+                          <div className="mt-3 flex flex-col gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleExpandSearchArea()}
+                              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-card border border-line bg-surface px-3 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
+                            >
+                              <Expand className="h-4 w-4 text-brand" />
+                              <span>Widen Search (18 km)</span>
+                            </button>
+                            {activeFilter !== "pushpak" && isNightServiceIST && (
+                              <button
+                                type="button"
+                                onClick={() => handleSelectFilter("pushpak")}
+                                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-card border border-line bg-surface px-3 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
+                              >
+                                <Plane className="h-4 w-4 text-brand" />
+                                <span>24/7 Airport Buses</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleViewMorningSchedule()}
+                              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-card bg-brand px-3 py-2 text-[13px] font-semibold text-white hover:bg-brand-hover"
+                            >
+                              <CalendarClock className="h-4 w-4" />
+                              <span>Morning Schedule</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {filteredBuses.map((bus) => (
+                            <BusCard
+                              key={`desk-${bus.id}`}
+                              bus={bus}
+                              selected={selectedBusId === bus.id}
+                              onClick={() => handleSelectBus(bus)}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+
+            {activeTab === "routes" && <RoutesTabView />}
+            {activeTab === "favorites" && <FavoritesTabView />}
+            {activeTab === "settings" && (
+              <SettingsTabView
+                onOpenNotifications={() => setNotifOpen(true)}
+                onOpenReport={() => setReportOpen(true)}
+              />
+            )}
+          </div>
+        </aside>
+
+        {/* Mobile-only Tab Content when not on Map tab */}
+        {activeTab !== "map" && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:hidden">
+            {activeTab === "routes" && <RoutesTabView />}
+            {activeTab === "favorites" && <FavoritesTabView />}
+            {activeTab === "settings" && (
+              <SettingsTabView
+                onOpenNotifications={() => setNotifOpen(true)}
+                onOpenReport={() => setReportOpen(true)}
+              />
+            )}
+          </div>
+        )}
+
+        {/* Map Canvas */}
+        <div
+          className={
+            activeTab === "map"
+              ? "relative flex min-h-0 flex-1 flex-col overflow-hidden"
+              : "hidden min-h-0 flex-1 flex-col overflow-hidden md:flex"
+          }
+        >
+          <div className="relative z-0 isolate min-h-0 flex-1 overflow-hidden bg-subtle">
             <SmartBusMap
               buses={filteredBuses}
               selectedBusId={selectedBusId}
               focusBus={selectedBus}
               showPolyline={true}
-              showTraffic={showTraffic}
+              activeJourney={activeJourney}
+              mapPickMode={mapPickMode}
+              onPickMapLocation={(coord) => {
+                setPickedMapCoord(coord);
+                setMapPickMode(false);
+                setMenuToast(null);
+              }}
               onSelectBus={handleSelectBus}
+              onRecenter={handleRecenterGPS}
               center={mapCenter}
               zoom={mapZoom}
               recenterNonce={recenterNonce}
-              compactMarkers={settings.compactMarkers}
+              compactMarkers={false}
               showMissingKeyBanner={true}
+              showControls={true}
               mapInstanceId="smartbus-home-map"
             />
 
-            {/* Floating "Where to?" Search Bar with Mic Trigger & Live Suggestions */}
-            <div
-              ref={searchBoxRef}
-              className="pointer-events-none absolute left-3.5 right-3.5 top-3.5 z-30"
-            >
-              <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] px-3.5 py-2.5 shadow-lg">
-                <Search className="h-4 w-4 shrink-0 text-[#A1A1AA]" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onFocus={() => setSearchFocused(true)}
-                  onChange={(e) => {
-                    setSearchQuery(e.target.value);
-                    setSearchFocused(true);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") setSearchFocused(false);
-                  }}
-                  placeholder="Where to? (e.g. Ameerpet, 158H/F)"
-                  aria-label="Where to?"
-                  className="w-full bg-transparent text-sm text-white placeholder:text-[#A1A1AA] focus:outline-none"
-                />
-                {searchQuery && (
+            {/* Floating Search Bar Over Map (full width on mobile, 360px on desktop; 48px high, 12px radius, shadow-md) */}
+            <div className="pointer-events-none absolute left-4 right-4 top-4 z-30 md:right-auto md:w-[360px]">
+              <div
+                data-search-container="true"
+                ref={searchBoxRef}
+                className="relative"
+              >
+                <div className="pointer-events-auto flex h-12 items-center gap-1.5 rounded-card border border-line bg-surface px-3 shadow-float focus-within:border-brand">
+                  <Search className="h-4 w-4 shrink-0 text-muted" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onFocus={() => setSearchFocused(true)}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setSearchQuery(nextVal);
+                      setSearchFocused(true);
+                      setOfflineSearchState(null);
+                      setSearching(Boolean(nextVal.trim()));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        setSearchFocused(false);
+                      }
+                    }}
+                    placeholder="Search stop or bus route"
+                    aria-label="Search stops or bus routes"
+                    className="min-w-0 flex-1 bg-transparent text-[14px] text-ink placeholder:text-muted focus:outline-none"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery("");
+                        setSearching(false);
+                        setSearchFocused(false);
+                      }}
+                      aria-label="Clear search"
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setVoiceOpen(true)}
+                    aria-label="Voice search"
+                    title="Voice search"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
+                  >
+                    <Mic className="h-4 w-4" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
-                      setSearchQuery("");
-                      setSuggestions({ buses: [], stops: [] });
+                      setPlannerOpen((prev) => !prev);
+                      setSearchFocused(false);
                     }}
-                    aria-label="Clear search"
-                    className="rounded-md p-1 text-[#A1A1AA] hover:text-white"
+                    aria-expanded={plannerOpen}
+                    aria-label="Directions A to B"
+                    title="Directions"
+                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                      plannerOpen
+                        ? "bg-brand text-white"
+                        : "bg-subtle text-ink hover:bg-brand-tint hover:text-brand"
+                    }`}
                   >
-                    <X className="h-4 w-4" />
+                    <CornerUpRight className="h-4 w-4" />
                   </button>
-                )}
+                </div>
+              </div>
+            </div>
+
+            {/* Mobile Full-Height Search & Planner Overlays (never nested tiny box, clean z-40 layer) */}
+            {showFullSearchResults && (
+              <div className="pointer-events-auto absolute inset-x-0 bottom-0 top-[76px] z-40 overflow-y-auto border-t border-line bg-surface p-4 md:hidden">
+                <div className="mb-3 flex items-center justify-between">
+                  <span className="text-[12px] font-semibold text-muted">
+                    Results for &ldquo;{searchQuery.trim()}&rdquo;
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSearchFocused(false)}
+                    className="text-[12px] font-semibold text-brand"
+                  >
+                    Close
+                  </button>
+                </div>
+                {renderFullHeightSearchBody()}
+              </div>
+            )}
+
+            {plannerOpen && (
+              <div className="pointer-events-auto absolute inset-x-3 bottom-3 top-[76px] z-40 overflow-y-auto md:hidden">
+                <TripPlannerPanel
+                  initialDestination={plannerDestStop}
+                  activeJourneyId={activeJourney?.id ?? null}
+                  onSelectJourney={(j) => setActiveJourney(j)}
+                  onSelectBusId={(bid) => {
+                    setSelectedBusId(bid);
+                    setDetailMode("live");
+                    setPlannerOpen(false);
+                  }}
+                  onSelectScheduledRoute={(rid) =>
+                    handleOpenScheduledRoute(rid)
+                  }
+                  onRequestMapPick={() => {
+                    setMapPickMode(true);
+                    setPlannerOpen(false);
+                    setMenuToast("Tap map to choose boarding point");
+                  }}
+                  pickedMapCoord={pickedMapCoord}
+                  onClose={() => {
+                    setPlannerOpen(false);
+                    setActiveJourney(null);
+                  }}
+                />
+              </div>
+            )}
+
+            {/* Map Pick Mode Banner */}
+            {mapPickMode && (
+              <div className="pointer-events-auto absolute bottom-6 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-pill border border-brand bg-surface px-4 py-2 text-[12px] font-semibold text-ink shadow-float">
+                <span>Tap on map to pick boarding location</span>
                 <button
                   type="button"
-                  onClick={() => setVoiceOpen(true)}
-                  aria-label="Open Voice Assistant"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[#10B981] transition-colors hover:bg-[#2C2C2E]"
+                  onClick={() => setMapPickMode(false)}
+                  className="text-brand hover:underline"
                 >
-                  <Mic className="h-5 w-5" />
+                  Cancel
                 </button>
               </div>
+            )}
 
-              {/* Autocomplete Suggestions Dropdown */}
-              <AnimatePresence>
-                {searchFocused && (
-                  <motion.div
-                    initial={{ opacity: 0, y: -4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -4 }}
-                    transition={{ duration: 0.14 }}
-                    className="pointer-events-auto mt-2 max-h-72 overflow-y-auto rounded-xl border border-[#2C2C2E] bg-[#1C1C1E] p-2 shadow-2xl"
-                  >
-                    {!searchQuery.trim() ? (
-                      <div>
-                        <p className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[#A1A1AA] uppercase">
-                          Popular Hyderabad Hubs
-                        </p>
-                        <div className="mt-1 flex flex-wrap gap-1.5 px-1 pb-1">
-                          {POPULAR_STOPS.map((stop) => (
-                            <button
-                              key={stop.id}
-                              type="button"
-                              onClick={() => void handleSelectStopSuggestion(stop)}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[#2C2C2E] bg-[#121212] px-2.5 py-1.5 text-xs font-medium text-white hover:border-[#10B981]"
-                            >
-                              <MapPin className="h-3 w-3 text-[#10B981]" />
-                              <span>{stop.name}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ) : searching &&
-                      suggestions.buses.length === 0 &&
-                      suggestions.stops.length === 0 ? (
-                      <p className="px-3 py-3 text-xs text-[#A1A1AA]">
-                        Searching Hyderabad routes &amp; stops...
-                      </p>
-                    ) : suggestions.buses.length === 0 &&
-                      suggestions.stops.length === 0 ? (
-                      <p className="px-3 py-3 text-xs text-[#A1A1AA]">
-                        No matching routes or stops for &ldquo;{searchQuery}&rdquo;
-                      </p>
-                    ) : (
-                      <div className="space-y-2">
-                        {suggestions.buses.length > 0 && (
-                          <div>
-                            <p className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[#A1A1AA] uppercase">
-                              Live Buses
-                            </p>
-                            {suggestions.buses.map((bus) => (
-                              <button
-                                key={`sug-bus-${bus.id}`}
-                                type="button"
-                                onClick={() => handleSelectBusSuggestion(bus)}
-                                className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-2 text-left hover:bg-[#2C2C2E]"
-                              >
-                                <div className="flex min-w-0 items-center gap-2.5">
-                                  <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#10B981] px-2 py-0.5 text-[11px] font-bold text-[#09090B]">
-                                    <Bus className="h-3 w-3" />
-                                    {bus.routeNumber}
-                                  </span>
-                                  <div className="min-w-0">
-                                    <p className="truncate text-xs font-semibold text-white">
-                                      {bus.routeName}
-                                    </p>
-                                    <p className="truncate text-[11px] text-[#A1A1AA]">
-                                      Next: {bus.nextStop}
-                                    </p>
-                                  </div>
-                                </div>
-                                <span className="shrink-0 text-xs font-bold text-[#10B981]">
-                                  {bus.etaMinutes}m
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-
-                        {suggestions.stops.length > 0 && (
-                          <div>
-                            <p className="px-2 py-1 text-[10px] font-semibold tracking-wider text-[#A1A1AA] uppercase">
-                              Hyderabad Stops
-                            </p>
-                            {suggestions.stops.map((stop) => (
-                              <button
-                                key={`sug-stop-${stop.id}`}
-                                type="button"
-                                onClick={() => void handleSelectStopSuggestion(stop)}
-                                className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-left hover:bg-[#2C2C2E]"
-                              >
-                                <MapPin className="h-4 w-4 shrink-0 text-[#10B981]" />
-                                <span className="truncate text-xs font-medium text-white">
-                                  {stop.name}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
-            {/* Right-Edge Floating Circular Buttons: Live Traffic, Recenter GPS & Report Issue */}
-            <div className="pointer-events-none absolute bottom-5 right-3.5 z-20 flex flex-col gap-2.5">
-              <button
-                type="button"
-                onClick={() => setShowTraffic((prev) => !prev)}
-                aria-label="Toggle live traffic layer"
-                aria-pressed={showTraffic}
-                title={showTraffic ? "Live Traffic: ON" : "Live Traffic: OFF"}
-                className={`pointer-events-auto flex h-11 w-11 items-center justify-center rounded-full border bg-zinc-950/90 backdrop-blur-md shadow-lg transition-all hover:bg-zinc-900 active:scale-95 ${
-                  showTraffic
-                    ? "border-emerald-500/60 text-emerald-400 ring-1 ring-emerald-500/30"
-                    : "border-white/15 text-zinc-400"
-                }`}
-              >
-                <Layers className="h-5 w-5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleRecenterGPS}
-                aria-label="Recenter GPS"
-                title="Recenter GPS"
-                className="pointer-events-auto flex h-11 w-11 items-center justify-center rounded-full border border-[#2C2C2E] bg-[#1C1C1E] text-white shadow-lg transition-transform hover:bg-[#2C2C2E] active:scale-95"
-              >
-                <LocateFixed className="h-5 w-5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setReportOpen(true)}
-                aria-label="Report Issue"
-                title="Report Issue"
-                className="pointer-events-auto flex h-11 w-11 items-center justify-center rounded-full border border-[#2C2C2E] bg-[#1C1C1E] text-[#F59E0B] shadow-lg transition-transform hover:bg-[#2C2C2E] active:scale-95"
-              >
-                <AlertTriangle className="h-5 w-5" />
-              </button>
-            </div>
-
-            {/* Subtle GPS Toast */}
+            {/* Subtle Toast */}
             <AnimatePresence>
-              {menuToast && (
+              {menuToast && !mapPickMode && (
                 <motion.div
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0, y: 8 }}
-                  className="pointer-events-none absolute left-1/2 top-[72px] z-30 -translate-x-1/2 rounded-full border border-[#2C2C2E] bg-[#1C1C1E] px-3.5 py-1.5 text-xs font-medium text-white shadow-lg"
+                  className="pointer-events-none absolute left-1/2 top-20 z-30 -translate-x-1/2 rounded-pill border border-line bg-surface px-3.5 py-1.5 text-[12px] font-medium text-ink shadow-float md:top-4"
                 >
                   {menuToast}
                 </motion.div>
@@ -496,21 +956,48 @@ export default function HomePage() {
             </AnimatePresence>
           </div>
 
-          {/* Draggable Nearby Buses Bottom Sheet */}
-          <NearbyBusesSheet
-            buses={filteredBuses}
-            selectedBusId={selectedBusId}
-            onSelectBus={(bus) => setSelectedBusId(bus.id)}
-          />
+          {/* Mobile-Only Draggable Nearby Buses / Detail Bottom Sheet */}
+          <div className="md:hidden">
+            <NearbyBusesSheet
+              buses={filteredBuses}
+              selectedBusId={selectedBusId}
+              onSelectBus={handleSelectBus}
+              activeFilter={activeFilter}
+              onSelectFilter={handleSelectFilter}
+              filterCounts={filterCounts}
+              isNightServiceIST={isNightServiceIST}
+              loadingLiveFeed={loadingLiveFeed}
+              feedError={feedError}
+              onRetry={() => void retryLiveFeed()}
+              onExpandArea={() => void handleExpandSearchArea()}
+              onViewMorningSchedule={() => void handleViewMorningSchedule()}
+              detailMode={detailMode}
+              detailBusId={selectedBusId}
+              detailRouteId={detailRouteId}
+              onCloseDetail={handleCloseDetail}
+              onRoutePathReady={(schedBus) => {
+                setScheduledMapBus(schedBus);
+                setMapCenter({ lat: schedBus.lat, lng: schedBus.lng });
+                setMapZoom(12.6);
+                setRecenterNonce((n) => n + 1);
+              }}
+              onScrollFreezeChange={setListScrollFrozen}
+            />
+          </div>
         </div>
-      )}
+      </div>
 
-      {activeTab === "routes" && <RoutesTabView />}
-      {activeTab === "favorites" && <FavoritesTabView />}
-      {activeTab === "settings" && <SettingsTabView />}
-
-      {/* Fixed 4-Tab Bottom Navigation Bar */}
-      <BottomNav activeTab={activeTab} onChangeTab={setActiveTab} />
+      {/* Mobile-Only Fixed Bottom Navigation Bar */}
+      <div className="md:hidden">
+        <BottomNav
+          variant="mobile"
+          activeTab={activeTab}
+          onChangeTab={(tab) => {
+            setActiveTab(tab);
+            setSearchFocused(false);
+          }}
+        />
+      </div>
 
       {/* Overlays & Modals */}
       <VoiceAssistantOverlay />
