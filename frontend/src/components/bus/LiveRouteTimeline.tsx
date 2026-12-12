@@ -1,16 +1,90 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
-import { Bus, Check, Crosshair, Info } from "lucide-react";
-import { BusStopsTimelineResponse, BusTelemetry } from "@/types/transit";
-import { splitStopAndDirection } from "@/lib/formatTransit";
-import { formatSignalAgeLabel } from "@/lib/busLifecycle";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { ChevronDown, ChevronUp } from "lucide-react";
+import {
+  BusStopTimelineItem,
+  BusStopsTimelineResponse,
+  BusTelemetry,
+} from "@/types/transit";
+import { formatStopName } from "@/lib/formatTransit";
 
 interface LiveRouteTimelineProps {
   timeline: BusStopsTimelineResponse | null;
   bus: BusTelemetry;
   loading?: boolean;
   onRetry?: () => void;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+  onNextStopOffscreenChange?: (
+    offscreen: boolean,
+    jumpToNextStop: () => void
+  ) => void;
+}
+
+function parseClockLabelToMinutes(
+  label: string | null | undefined
+): number | null {
+  if (!label) return null;
+  const match = label.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/i);
+  if (!match) return null;
+  let hour = Number.parseInt(match[1], 10);
+  const minute = Number.parseInt(match[2], 10);
+  const meridiem = match[3].toUpperCase();
+  if (meridiem === "PM" && hour < 12) hour += 12;
+  if (meridiem === "AM" && hour === 12) hour = 0;
+  return hour * 60 + minute;
+}
+
+function formatScheduleSubtext(
+  stop: BusStopTimelineItem,
+  bus: BusTelemetry
+): string {
+  const schedMins = parseClockLabelToMinutes(stop.scheduledTime);
+  const predMins = parseClockLabelToMinutes(stop.predictedArrivalTime);
+
+  let delayMins: number | null = null;
+  if (schedMins !== null && predMins !== null) {
+    let diff = predMins - schedMins;
+    if (diff < -720) diff += 1440;
+    if (diff > 720) diff -= 1440;
+    delayMins = Math.round(diff);
+  } else if (typeof bus.actualDelayMins === "number") {
+    delayMins = Math.round(bus.actualDelayMins);
+  } else if (typeof bus.delayMinutes === "number" && bus.delayMinutes !== 0) {
+    delayMins = Math.round(bus.delayMinutes);
+  }
+
+  if (stop.scheduledTime) {
+    if (delayMins !== null && delayMins >= 1) {
+      return `Scheduled ${stop.scheduledTime} · ${delayMins} min late`;
+    }
+    if (delayMins !== null && delayMins <= -1) {
+      return `Scheduled ${stop.scheduledTime} · ${Math.abs(delayMins)} min early`;
+    }
+    return `Scheduled ${stop.scheduledTime} · On time`;
+  }
+
+  if (delayMins !== null && delayMins >= 1) {
+    return `${stop.distanceKm} km · ${delayMins} min late`;
+  }
+  return `${stop.distanceKm} km`;
+}
+
+function formatLiveEtaMainText(stop: BusStopTimelineItem): string {
+  if (stop.etaMinutes === null || !Number.isFinite(stop.etaMinutes)) {
+    return "—";
+  }
+  if (stop.etaMinutes <= 0) {
+    return "Arriving";
+  }
+  return `${Math.round(stop.etaMinutes)} min`;
 }
 
 export function LiveRouteTimeline({
@@ -18,334 +92,388 @@ export function LiveRouteTimeline({
   bus,
   loading = false,
   onRetry,
+  scrollContainerRef,
+  onNextStopOffscreenChange,
 }: LiveRouteTimelineProps) {
-  const stops = timeline?.stops ?? [];
-  const pingAgeSec = timeline?.gpsAgeSeconds ?? bus.gpsAgeSeconds ?? 0;
-  const isSignalLost =
-    timeline?.status === "signal_lost" ||
-    (timeline?.status !== "trip_ended" && pingAgeSec > 60);
+  const stops = useMemo(() => timeline?.stops ?? [], [timeline?.stops]);
+  const isSignalLost = timeline?.status === "signal_lost";
   const isTripEnded = timeline?.status === "trip_ended";
 
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const nextStopRowRef = useRef<HTMLDivElement | null>(null);
-  const userScrolledRef = useRef(false);
-  const autoScrolledBusRef = useRef<string | null>(null);
+  const [passedExpanded, setPassedExpanded] = useState(false);
 
-  const nextIdx = timeline?.currentStopIndex ?? 0;
-  const hasBetweenBusMarker =
-    !isTripEnded &&
-    stops.length > 1 &&
-    timeline !== null &&
-    nextIdx > 0 &&
-    timeline.progressRatio < nextIdx &&
-    nextIdx - timeline.progressRatio >= 0.05;
+  // Partition stops into passed vs upcoming (starting with NEXT stop at index 0)
+  const { passedStops, upcomingStops } = useMemo(() => {
+    if (stops.length === 0) {
+      return {
+        passedStops: [] as BusStopTimelineItem[],
+        upcomingStops: [] as BusStopTimelineItem[],
+      };
+    }
+    if (isTripEnded) {
+      return {
+        passedStops: stops,
+        upcomingStops: [] as BusStopTimelineItem[],
+      };
+    }
+    const firstActiveIdx = stops.findIndex(
+      (s) => s.status === "current" || s.status === "upcoming"
+    );
+    if (firstActiveIdx < 0) {
+      return {
+        passedStops: stops,
+        upcomingStops: [] as BusStopTimelineItem[],
+      };
+    }
+    return {
+      passedStops: stops.slice(0, firstActiveIdx),
+      upcomingStops: stops.slice(firstActiveIdx),
+    };
+  }, [stops, isTripEnded]);
 
-  // Reset user scroll flag when switching to a different bus
+  const nextStopId = upcomingStops[0]?.id ?? null;
+
+  // Map of stopId -> DOM row element for exact stop-ID scrolling & visibility tracking
+  const stopElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const isUserScrollingRef = useRef(false);
+  const userScrollIdleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const programmaticScrollRef = useRef(false);
+  const programmaticTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const lastScrolledBusIdRef = useRef<string | null>(null);
+  const lastScrolledNextStopIdRef = useRef<string | null>(null);
+  const onOffscreenRef = useRef(onNextStopOffscreenChange);
+  onOffscreenRef.current = onNextStopOffscreenChange;
+
+  // Collapse passed stops whenever switching to a different bus
   useEffect(() => {
-    userScrolledRef.current = false;
-    autoScrolledBusRef.current = null;
+    setPassedExpanded(false);
+    lastScrolledNextStopIdRef.current = null;
+    isUserScrollingRef.current = false;
   }, [bus.id]);
 
-  // Auto-scroll to the next stop ONCE on initial load (never interrupting manual user scrolling)
+  // Track user scrolling on the single panel scroll container
   useEffect(() => {
-    if (
-      stops.length === 0 ||
-      userScrolledRef.current ||
-      autoScrolledBusRef.current === bus.id
-    ) {
+    const container = scrollContainerRef?.current;
+    if (!container) return;
+
+    const markUserScrolling = () => {
+      if (programmaticScrollRef.current) return;
+      isUserScrollingRef.current = true;
+      if (userScrollIdleTimerRef.current) {
+        clearTimeout(userScrollIdleTimerRef.current);
+      }
+      userScrollIdleTimerRef.current = setTimeout(() => {
+        isUserScrollingRef.current = false;
+      }, 2500);
+    };
+
+    container.addEventListener("scroll", markUserScrolling, { passive: true });
+    container.addEventListener("wheel", markUserScrolling, { passive: true });
+    container.addEventListener("touchstart", markUserScrolling, {
+      passive: true,
+    });
+
+    return () => {
+      container.removeEventListener("scroll", markUserScrolling);
+      container.removeEventListener("wheel", markUserScrolling);
+      container.removeEventListener("touchstart", markUserScrolling);
+      if (userScrollIdleTimerRef.current) {
+        clearTimeout(userScrollIdleTimerRef.current);
+      }
+    };
+  }, [scrollContainerRef]);
+
+  const scrollToNextStop = useCallback(
+    (behavior: ScrollBehavior = "smooth") => {
+      if (!nextStopId) return;
+      const container = scrollContainerRef?.current;
+      const targetEl = stopElementsRef.current.get(nextStopId);
+      if (!container || !targetEl) return;
+
+      programmaticScrollRef.current = true;
+      if (programmaticTimerRef.current) {
+        clearTimeout(programmaticTimerRef.current);
+      }
+
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const targetScrollTop =
+        container.scrollTop + (targetRect.top - containerRect.top) - 8;
+
+      container.scrollTo({
+        top: Math.max(0, targetScrollTop),
+        behavior,
+      });
+
+      programmaticTimerRef.current = setTimeout(() => {
+        programmaticScrollRef.current = false;
+      }, 450);
+    },
+    [nextStopId, scrollContainerRef]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (programmaticTimerRef.current) {
+        clearTimeout(programmaticTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Auto-scroll ONLY on initial render for this bus OR when nextStopId changes
+  // AND the user is not currently scrolling. Never re-runs on steady polls.
+  useLayoutEffect(() => {
+    if (!nextStopId) return;
+    const isInitialForBus = lastScrolledBusIdRef.current !== bus.id;
+    const nextStopChanged = lastScrolledNextStopIdRef.current !== nextStopId;
+
+    if (!isInitialForBus && !nextStopChanged) return;
+    if (!isInitialForBus && isUserScrollingRef.current) return;
+
+    let innerRaf = 0;
+    const outerRaf = requestAnimationFrame(() => {
+      innerRaf = requestAnimationFrame(() => {
+        if (!isInitialForBus && isUserScrollingRef.current) return;
+        const targetEl = stopElementsRef.current.get(nextStopId);
+        if (!targetEl) return;
+        scrollToNextStop(isInitialForBus ? "auto" : "smooth");
+        lastScrolledBusIdRef.current = bus.id;
+        lastScrolledNextStopIdRef.current = nextStopId;
+      });
+    });
+
+    return () => {
+      cancelAnimationFrame(outerRaf);
+      if (innerRaf) cancelAnimationFrame(innerRaf);
+    };
+  }, [bus.id, nextStopId, scrollToNextStop]);
+
+  // Observe whether the NEXT stop element is off-screen inside the scroll container
+  useEffect(() => {
+    const container = scrollContainerRef?.current;
+    if (!nextStopId || isTripEnded || !container) {
+      onOffscreenRef.current?.(false, () => scrollToNextStop("smooth"));
       return;
     }
-    if (nextStopRowRef.current) {
-      autoScrolledBusRef.current = bus.id;
-      requestAnimationFrame(() => {
-        nextStopRowRef.current?.scrollIntoView({
-          behavior: "smooth",
-          block: "center",
-        });
-      });
+
+    const targetEl = stopElementsRef.current.get(nextStopId);
+    if (!targetEl || typeof IntersectionObserver === "undefined") {
+      onOffscreenRef.current?.(false, () => scrollToNextStop("smooth"));
+      return;
     }
-  }, [bus.id, stops.length]);
 
-  const handleJumpToNextStop = () => {
-    userScrolledRef.current = false;
-    nextStopRowRef.current?.scrollIntoView({
-      behavior: "smooth",
-      block: "center",
-    });
-  };
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        onOffscreenRef.current?.(!entry.isIntersecting, () =>
+          scrollToNextStop("smooth")
+        );
+      },
+      {
+        root: container,
+        threshold: 0.15,
+      }
+    );
 
-  return (
-    <div className="rounded-card border border-line bg-canvas p-3.5">
-      {/* Timeline Top Bar: Live/Signal Lost Pill + Updated ago + Jump to next stop */}
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          {isTripEnded ? (
-            <span className="inline-flex items-center gap-1.5 rounded-pill border border-line bg-surface px-2.5 py-0.5 text-[11px] font-semibold text-muted">
-              <span className="h-2 w-2 rounded-full bg-muted" />
-              Ended
-            </span>
-          ) : isSignalLost ? (
-            <span className="inline-flex items-center gap-1.5 rounded-pill border border-delay/40 bg-surface px-2.5 py-0.5 text-[11px] font-semibold text-delay tabular-nums">
-              <span className="h-2 w-2 rounded-full bg-delay" />
-              Signal lost · {formatSignalAgeLabel(pingAgeSec)}
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-pill border border-live/35 bg-surface px-2.5 py-0.5 text-[11px] font-semibold text-live tabular-nums">
-              <span className="h-2 w-2 rounded-full bg-live animate-pulse" />
-              Live · Updated {formatSignalAgeLabel(pingAgeSec)}
-            </span>
-          )}
-          {stops.length > 0 && (
-            <span className="text-[11px] font-medium text-muted tabular-nums">
-              {stops.length} stops
-            </span>
-          )}
-        </div>
+    observer.observe(targetEl);
+    return () => {
+      observer.disconnect();
+    };
+  }, [nextStopId, isTripEnded, passedExpanded, scrollContainerRef, scrollToNextStop]);
 
-        {!isTripEnded && stops.length > 0 && (
+  if (loading && stops.length === 0) {
+    return (
+      <div className="space-y-3 py-2">
+        {[1, 2, 3, 4].map((row) => (
+          <div key={row} className="flex items-center gap-3 animate-pulse">
+            <div className="h-3.5 w-3.5 rounded-full bg-subtle" />
+            <div className="flex-1 space-y-1.5">
+              <div className="h-3.5 w-3/4 rounded bg-subtle" />
+              <div className="h-2.5 w-1/2 rounded bg-subtle" />
+            </div>
+            <div className="h-4 w-12 rounded bg-subtle" />
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  if (stops.length === 0) {
+    return (
+      <div className="rounded-card border border-line bg-canvas p-4 text-center">
+        <p className="text-[13px] font-medium text-muted">
+          Stop list unavailable
+        </p>
+        {onRetry && (
           <button
             type="button"
-            onClick={handleJumpToNextStop}
-            className="inline-flex min-h-[30px] items-center gap-1 rounded-pill border border-line bg-surface px-2.5 py-1 text-[11px] font-semibold text-brand shadow-card hover:bg-subtle"
+            onClick={onRetry}
+            className="mt-2 min-h-[36px] rounded-chip border border-line bg-surface px-3 text-[12px] font-semibold text-ink hover:bg-subtle"
           >
-            <Crosshair className="h-3 w-3" />
-            <span>Jump to next stop</span>
+            Retry
           </button>
         )}
       </div>
+    );
+  }
 
-      {isSignalLost && !isTripEnded && (
-        <div className="mb-2.5 rounded-chip border border-delay/35 bg-surface px-2.5 py-1.5 text-[11px] font-medium text-delay">
-          Signal lost — ETAs shown below are last known estimates.
+  const passedLabel =
+    passedStops.length === 1
+      ? isTripEnded
+        ? "1 stop completed"
+        : "1 stop passed"
+      : isTripEnded
+        ? `${passedStops.length} stops completed`
+        : `${passedStops.length} stops passed`;
+
+  return (
+    <div className="relative">
+      {/* Collapsed passed stops toggle row (no tick rows in default view) */}
+      {passedStops.length > 0 && (
+        <div className="mb-1">
+          <button
+            type="button"
+            onClick={() => setPassedExpanded((prev) => !prev)}
+            aria-expanded={passedExpanded}
+            className="flex min-h-[36px] w-full items-center justify-between rounded-chip px-2 py-1.5 text-[12px] font-medium text-muted transition-colors hover:bg-subtle hover:text-ink"
+          >
+            <span className="inline-flex items-center gap-1.5 tabular-nums">
+              <span>{passedLabel}</span>
+              {passedExpanded ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+            </span>
+            <span className="text-[11px] text-muted">
+              {passedExpanded ? "Hide" : "Show"}
+            </span>
+          </button>
+
+          {passedExpanded && (
+            <div className="mt-1 space-y-0 border-b border-line pb-2">
+              {passedStops.map((stop, idx) => {
+                const cleanName = formatStopName(stop.name);
+                const isLastPassed = idx === passedStops.length - 1;
+                return (
+                  <div
+                    key={`${stop.id}-${stop.sequence}`}
+                    data-stop-id={stop.id}
+                    className="relative flex items-start gap-3 px-1 py-1.5"
+                  >
+                    <div className="relative flex w-4 shrink-0 flex-col items-center self-stretch">
+                      {idx > 0 && (
+                        <span className="-mt-1.5 h-2 w-0.5 bg-line" />
+                      )}
+                      <span className="relative z-10 mt-1 h-2 w-2 shrink-0 rounded-full bg-muted/45" />
+                      {(!isLastPassed || upcomingStops.length > 0) && (
+                        <span className="mt-0.5 min-h-[12px] w-0.5 flex-1 bg-line" />
+                      )}
+                    </div>
+                    <div className="flex min-w-0 flex-1 items-baseline justify-between gap-2">
+                      <p className="truncate text-[12px] font-medium text-muted">
+                        {cleanName}
+                      </p>
+                      {stop.scheduledTime && (
+                        <span className="shrink-0 text-[11px] text-muted tabular-nums">
+                          {stop.scheduledTime}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
-      {loading && stops.length === 0 ? (
-        <div className="space-y-3 py-2">
-          {[1, 2, 3, 4].map((row) => (
-            <div key={row} className="flex items-center gap-3 animate-pulse">
-              <div className="h-4 w-4 rounded-full bg-subtle" />
-              <div className="h-3.5 flex-1 rounded bg-subtle" />
-              <div className="h-4 w-14 rounded bg-subtle" />
-            </div>
-          ))}
-        </div>
-      ) : stops.length === 0 ? (
-        <div className="py-3 text-center">
-          <p className="text-[12px] font-medium text-muted">
-            Stop list unavailable
-          </p>
-          {onRetry && (
-            <button
-              type="button"
-              onClick={onRetry}
-              className="mt-2 min-h-[36px] rounded-chip border border-line bg-surface px-3 text-[12px] font-semibold text-ink hover:bg-subtle"
-            >
-              Retry
-            </button>
-          )}
-        </div>
-      ) : (
-        <div
-          ref={scrollContainerRef}
-          onScroll={() => {
-            userScrolledRef.current = true;
-          }}
-          onWheel={() => {
-            userScrolledRef.current = true;
-          }}
-          onTouchMove={() => {
-            userScrolledRef.current = true;
-          }}
-          className="relative space-y-0"
-        >
-          {stops.map((stop, idx) => {
-            const isPassed = isTripEnded || stop.status === "passed";
-            const isCurrent = !isTripEnded && stop.status === "current";
-            const isLast = idx === stops.length - 1;
-            const showBusEnRouteBeforeThis =
-              hasBetweenBusMarker && idx === timeline?.currentStopIndex;
-
-            const { name: cleanName, direction: diffDirection } =
-              splitStopAndDirection(stop.name, bus.destination);
-
-            const hasEta =
-              !isPassed &&
-              stop.etaMinutes !== null &&
-              stop.etaMinutes !== undefined &&
-              Boolean(stop.predictedArrivalTime);
-
-            const delayMins =
-              typeof stop.delayMinutes === "number" ? stop.delayMinutes : null;
-
-            const isEstimated = Boolean(
-              stop.isEstimated || (stop.etaMinutes !== null && stop.etaMinutes > 20)
-            );
+      {/* Upcoming stops list with NEXT stop at the top */}
+      {upcomingStops.length > 0 && (
+        <div className="relative space-y-0">
+          {upcomingStops.map((stop, idx) => {
+            const isNextStop = idx === 0;
+            const isLast = idx === upcomingStops.length - 1;
+            const cleanName = formatStopName(stop.name);
+            const etaMain = formatLiveEtaMainText(stop);
+            const scheduleSub = formatScheduleSubtext(stop, bus);
+            const isEtaUnavailable =
+              stop.etaMinutes === null || !Number.isFinite(stop.etaMinutes);
 
             return (
-              <React.Fragment key={`${stop.id}-${stop.sequence}`}>
-                {/* Bus icon positioned along vertical line between last passed and next stop */}
-                {showBusEnRouteBeforeThis && (
-                  <div className="relative flex items-center gap-3 py-1.5">
-                    <div className="relative flex w-5 shrink-0 justify-center">
-                      <span className="absolute -top-3 bottom-0 w-0.5 bg-brand/60" />
-                      <span className="relative z-10 flex h-5 w-5 items-center justify-center rounded-full border-2 border-surface bg-brand text-white shadow-card">
-                        <Bus className="h-2.5 w-2.5" />
-                      </span>
-                    </div>
-                    <div className="flex flex-1 items-center justify-between rounded-chip border border-brand/25 bg-brand-tint px-2.5 py-1 text-[11px] font-semibold text-brand tabular-nums">
-                      <span>
-                        {bus.motionState === "stopped" || timeline?.isBusStopped
-                          ? "Stopped"
-                          : `Bus ${bus.routeNumber} • ${Math.round(
-                              timeline?.smoothedSpeedKmh ?? bus.speedKmh
-                            )} km/h`}
-                      </span>
-                      <span className="text-muted">En route</span>
-                    </div>
-                  </div>
-                )}
+              <div
+                key={`${stop.id}-${stop.sequence}`}
+                data-stop-id={stop.id}
+                ref={(el) => {
+                  if (el) {
+                    stopElementsRef.current.set(stop.id, el);
+                  } else {
+                    stopElementsRef.current.delete(stop.id);
+                  }
+                }}
+                className={`relative flex items-start gap-3 rounded-card px-2 py-2.5 transition-colors ${
+                  isNextStop ? "bg-brand-tint/60" : ""
+                }`}
+              >
+                {/* Vertical timeline rail */}
+                <div className="relative flex w-4 shrink-0 flex-col items-center self-stretch">
+                  {idx > 0 && (
+                    <span className="-mt-2.5 h-3 w-0.5 bg-line" />
+                  )}
 
-                <div
-                  ref={isCurrent ? nextStopRowRef : undefined}
-                  className="relative flex items-start gap-3 py-2"
-                >
-                  {/* Vertical connecting line & dot/tick */}
-                  <div className="relative flex w-5 shrink-0 flex-col items-center self-stretch">
-                    {idx > 0 && (
+                  {isNextStop ? (
+                    <span className="relative z-10 mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
                       <span
-                        className={`-mt-2 h-2.5 w-0.5 ${
-                          isPassed || isCurrent ? "bg-brand/60" : "bg-line"
+                        className={`h-3 w-3 rounded-full border-2 border-surface shadow-card ${
+                          isSignalLost ? "bg-delay" : "bg-brand"
                         }`}
                       />
-                    )}
+                    </span>
+                  ) : (
+                    <span className="relative z-10 mt-1 h-2.5 w-2.5 shrink-0 rounded-full border-2 border-muted/50 bg-surface" />
+                  )}
 
-                    {isPassed ? (
-                      <span className="relative z-10 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-line bg-subtle text-muted">
-                        <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
-                      </span>
-                    ) : isCurrent ? (
-                      <span className="relative z-10 flex h-4 w-4 shrink-0 items-center justify-center">
-                        <span
-                          className={`h-3.5 w-3.5 rounded-full border-2 border-surface shadow-card ${
-                            isSignalLost ? "bg-delay" : "bg-brand"
-                          }`}
-                        />
-                      </span>
-                    ) : (
-                      <span className="relative z-10 mt-0.5 h-2.5 w-2.5 shrink-0 rounded-full border-2 border-muted/50 bg-surface" />
-                    )}
-
-                    {!isLast && (
-                      <span
-                        className={`mt-0.5 min-h-[18px] w-0.5 flex-1 ${
-                          isPassed ? "bg-brand/40" : "bg-line"
-                        }`}
-                      />
-                    )}
-                  </div>
-
-                  {/* Stop Details + Big Live ETA Right Column */}
-                  <div className="flex min-w-0 flex-1 items-start justify-between gap-3 pb-1">
-                    {/* Left: Full wrapped stop name + optional different direction + secondary schedule/delay */}
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <p
-                          className={`break-words text-[13px] font-semibold leading-snug ${
-                            isPassed
-                              ? "text-muted"
-                              : isCurrent
-                                ? "text-brand"
-                                : "text-ink"
-                          }`}
-                        >
-                          {cleanName}
-                        </p>
-                        {isCurrent && (
-                          <span className="rounded-pill bg-brand px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
-                            Next
-                          </span>
-                        )}
-                      </div>
-
-                      {diffDirection && !isPassed && (
-                        <p className="mt-0.5 text-[11px] text-muted">
-                          {diffDirection}
-                        </p>
-                      )}
-
-                      {isPassed ? (
-                        <p className="mt-0.5 text-[11px] text-muted">
-                          {isTripEnded ? "Completed" : "Passed"}
-                        </p>
-                      ) : (
-                        <p className="mt-0.5 text-[11px] text-muted tabular-nums">
-                          {stop.scheduledTime ? (
-                            <>
-                              Scheduled {stop.scheduledTime}
-                              {delayMins !== null && (
-                                <>
-                                  {" · "}
-                                  {delayMins <= 1 ? (
-                                    <span className="font-semibold text-live">
-                                      On time
-                                    </span>
-                                  ) : delayMins <= 10 ? (
-                                    <span className="font-semibold text-delay">
-                                      {delayMins} min late
-                                    </span>
-                                  ) : (
-                                    <span className="font-semibold text-heavy">
-                                      {delayMins} min late
-                                    </span>
-                                  )}
-                                </>
-                              )}
-                            </>
-                          ) : (
-                            <span>{stop.distanceKm} km away</span>
-                          )}
-                        </p>
-                      )}
-                    </div>
-
-                    {/* Right: Big live time + "in X min" below it */}
-                    {!isPassed && (
-                      <div className="shrink-0 text-right tabular-nums">
-                        {hasEta ? (
-                          <>
-                            <p
-                              className={`text-[15px] font-bold leading-tight ${
-                                isSignalLost ? "text-delay" : "text-ink"
-                              }`}
-                            >
-                              {isSignalLost
-                                ? `Last known · ${stop.predictedArrivalTime}`
-                                : isEstimated
-                                  ? `est. ${stop.predictedArrivalTime}`
-                                  : stop.predictedArrivalTime}
-                            </p>
-                            <p className="mt-0.5 text-[11px] font-medium text-muted">
-                              {stop.etaMinutes === 0
-                                ? "Arriving"
-                                : `in ${stop.etaMinutes} min`}
-                              {isEstimated && !isSignalLost ? " · est." : ""}
-                            </p>
-                          </>
-                        ) : (
-                          <span
-                            title="ETA unavailable"
-                            className="inline-flex items-center gap-1 text-[14px] font-bold text-muted"
-                          >
-                            <span>—</span>
-                            <Info className="h-3.5 w-3.5" aria-label="ETA unavailable" />
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
+                  {!isLast && (
+                    <span className="mt-1 min-h-[16px] w-0.5 flex-1 bg-line" />
+                  )}
                 </div>
-              </React.Fragment>
+
+                {/* Stop name + Scheduled subtext on left, Live ETA main text on right */}
+                <div className="flex min-w-0 flex-1 items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p
+                      className={`truncate text-[13px] leading-snug ${
+                        isNextStop
+                          ? "font-semibold text-ink"
+                          : "font-medium text-ink"
+                      }`}
+                    >
+                      {cleanName}
+                    </p>
+                    <p className="mt-0.5 truncate text-[11px] text-muted tabular-nums">
+                      {scheduleSub}
+                    </p>
+                  </div>
+
+                  <span
+                    className={`shrink-0 text-right text-[14px] font-bold leading-snug tabular-nums ${
+                      isEtaUnavailable
+                        ? "text-muted"
+                        : isSignalLost
+                          ? "text-delay"
+                          : isNextStop
+                            ? "text-live"
+                            : "text-ink"
+                    }`}
+                  >
+                    {etaMain}
+                  </span>
+                </div>
+              </div>
             );
           })}
         </div>

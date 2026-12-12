@@ -219,7 +219,10 @@ export function NearbyBusesSheet({
             ) : buses.length === 0 ? (
               <div className="rounded-card border border-line bg-canvas p-4 text-center">
                 <p className="text-[14px] font-semibold text-ink">
-                  No buses nearby. Try a wider area
+                  No live buses right now
+                </p>
+                <p className="mt-1 text-[12px] text-muted">
+                  Try widening your search radius or checking scheduled departures.
                 </p>
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
                   {onExpandArea && (

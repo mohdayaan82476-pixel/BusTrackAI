@@ -82,7 +82,10 @@ async function fetchBackendRoadGeometry(
   signal?.addEventListener("abort", onParentAbort);
 
   try {
-    const res = await fetch(url, { signal: timeoutCtrl.signal });
+    const res = await fetch(url, {
+      cache: "no-store",
+      signal: timeoutCtrl.signal,
+    });
     if (!res.ok) return null;
     const data = (await res.json()) as {
       provider?: string;

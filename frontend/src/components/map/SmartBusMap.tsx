@@ -1060,7 +1060,7 @@ export const SmartBusMap = memo(function SmartBusMap(props: SmartBusMapProps) {
   } = props;
 
   const { theme } = useTransit();
-  const { hasUsableKey, mapId: contextMapId } = useMapsConfig();
+  const { hasUsableKey, configLoaded, mapId: contextMapId } = useMapsConfig();
   const resolvedMapId = contextMapId || GOOGLE_MAP_ID;
   const safeCenter: LatLng =
     center && Number.isFinite(center.lat) && Number.isFinite(center.lng)
@@ -1089,7 +1089,7 @@ export const SmartBusMap = memo(function SmartBusMap(props: SmartBusMapProps) {
         buses={visibleBuses}
         center={safeCenter}
         zoom={safeZoom}
-        showMissingKeyBanner={showMissingKeyBanner}
+        showMissingKeyBanner={showMissingKeyBanner && configLoaded}
       />
     );
   }

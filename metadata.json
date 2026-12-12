@@ -1,0 +1,8 @@
+{
+  "name": "SmartBus — Hyderabad Live TGSRTC Tracker",
+  "description": "Live Hyderabad TGSRTC bus tracking, Pushpak airport routes, trip planning, and fleet analytics.",
+  "requestFramePermissions": [
+    "geolocation",
+    "microphone"
+  ]
+}

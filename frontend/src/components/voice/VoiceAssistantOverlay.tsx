@@ -333,8 +333,9 @@ export function VoiceAssistantOverlay() {
                           <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-live tabular-nums">
                             <Clock className="h-3.5 w-3.5 shrink-0" />
                             <span>
-                              {liveMatched.etaMinutes} min arrival (
-                              {liveMatched.distanceKm.toFixed(1)} km)
+                              {liveMatched.etaMinutes === null
+                                ? `ETA — (${liveMatched.distanceKm.toFixed(1)} km)`
+                                : `${liveMatched.etaMinutes} min arrival (${liveMatched.distanceKm.toFixed(1)} km)`}
                             </span>
                           </p>
                         </div>

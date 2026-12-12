@@ -20,7 +20,7 @@ import {
 export const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL?.trim() ||
   process.env.NEXT_PUBLIC_API_BASE_URL?.trim() ||
-  "http://localhost:8000";
+  "";
 
 export function normalizeTransitText(text: string): string {
   return text
@@ -61,6 +61,7 @@ async function fetchWithTimeout(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, {
+      cache: "no-store",
       ...init,
       signal: controller.signal,
     });
@@ -73,12 +74,16 @@ export interface BackendHealth {
   status: string;
   source: "live_tgsrtc" | "simulator";
   active_buses: number;
+  vehicle_count?: number;
+  feed_age_seconds?: number | null;
   last_poll_at: string | null;
+  last_error?: string | null;
+  stale?: boolean;
 }
 
 export async function fetchHealth(): Promise<BackendHealth | null> {
   try {
-    const res = await fetchWithTimeout(`${API_BASE_URL}/api/v1/health`);
+    const res = await fetchWithTimeout(`${API_BASE_URL}/api/v1/health`, {}, 8000);
     if (res.ok) return (await res.json()) as BackendHealth;
   } catch {
     // Backend offline
@@ -91,7 +96,7 @@ export async function fetchNearbyBuses(
   lon = 78.4483,
   radiusKm = 8,
   serviceType?: ServiceType
-): Promise<{ buses: BusTelemetry[]; fromBackend: boolean }> {
+): Promise<{ buses: BusTelemetry[]; fromBackend: boolean; stale?: boolean }> {
   try {
     const params = new URLSearchParams({
       lat: String(lat),
@@ -102,12 +107,18 @@ export async function fetchNearbyBuses(
       params.set("service_type", serviceType);
     }
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/buses/nearby?${params.toString()}`
+      `${API_BASE_URL}/api/v1/buses/nearby?${params.toString()}`,
+      {},
+      12000
     );
     if (res.ok) {
       const data = (await res.json()) as BusTelemetry[];
       if (Array.isArray(data)) {
-        return { buses: data, fromBackend: true };
+        return {
+          buses: data,
+          fromBackend: true,
+          stale: res.headers.get("X-Transit-Stale") === "true",
+        };
       }
     }
   } catch {
@@ -286,11 +297,17 @@ function buildOfflineVoiceResponse(
   const eta = matched.etaMinutes;
   const dist = matched.distanceKm;
   const response =
-    language === "TE"
-      ? `తదుపరి బస్సు (${matched.routeNumber}) ${eta} నిమిషాల్లో వస్తుంది. ఇది ${dist} కి.మీ దూరంలో ఉంది.`
-      : language === "HI"
-        ? `अगली बस (${matched.routeNumber}) ${eta} मिनट में पहुंचेगी। यह ${dist} किमी दूर है।`
-        : `The next verified bus (${matched.routeNumber}) arrives in ${eta} mins (${dist} km away).`;
+    eta === null
+      ? language === "TE"
+        ? `బస్సు ${matched.routeNumber} ${dist} కి.మీ దూరంలో ఉంది. సమయం అందుబాటులో లేదు.`
+        : language === "HI"
+          ? `बस ${matched.routeNumber} ${dist} किमी दूर है। ETA उपलब्ध नहीं है।`
+          : `Bus ${matched.routeNumber} is ${dist} km away. ETA is currently unavailable.`
+      : language === "TE"
+        ? `తదుపరి బస్సు (${matched.routeNumber}) ${eta} నిమిషాల్లో వస్తుంది. ఇది ${dist} కి.మీ దూరంలో ఉంది.`
+        : language === "HI"
+          ? `अगली बस (${matched.routeNumber}) ${eta} मिनट में पहुंचेगी। यह ${dist} किमी दूर है।`
+          : `The next verified bus (${matched.routeNumber}) arrives in ${eta} mins (${dist} km away).`;
   return {
     response,
     language,
@@ -534,7 +551,7 @@ export async function fetchBusStopsTimeline(
             name: fallbackBus.nextStop,
             lat: fallbackBus.lat,
             lng: fallbackBus.lng,
-            etaMinutes: fallbackBus.etaMinutes,
+            etaMinutes: fallbackBus.etaMinutes ?? undefined,
           },
         ];
 
@@ -545,14 +562,20 @@ export async function fetchBusStopsTimeline(
     (best, d, i) => (d < distances[best] ? i : best),
     0
   );
-  const speed = fallbackBus.speedKmh >= 5 ? fallbackBus.speedKmh : 22;
+  const hasRealSpeed = fallbackBus.speedKmh >= 2;
 
   const items: BusStopTimelineItem[] = stops.map((s, idx) => {
     const dist = idx < currentIdx ? 0 : Number(distances[idx].toFixed(2));
-    const eta =
+    const eta: number | null =
       idx < currentIdx
         ? 0
-        : s.etaMinutes ?? Math.max(1, Math.round((dist / speed) * 60));
+        : typeof s.etaMinutes === "number"
+          ? s.etaMinutes
+          : dist <= 0.08
+            ? 0
+            : hasRealSpeed
+              ? Math.max(1, Math.round(((dist * 1.22) / fallbackBus.speedKmh) * 60))
+              : null;
     return {
       id: s.id,
       name: s.name,
@@ -693,7 +716,11 @@ export function subscribeLiveBuses(
   onBuses: (buses: BusTelemetry[], source: "live_tgsrtc" | "simulator") => void,
   onConnectionChange: (connected: boolean) => void
 ): () => void {
-  if (typeof window === "undefined" || typeof WebSocket === "undefined") {
+  if (
+    typeof window === "undefined" ||
+    typeof WebSocket === "undefined" ||
+    !API_BASE_URL
+  ) {
     onConnectionChange(false);
     return () => {};
   }

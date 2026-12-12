@@ -1,10 +1,11 @@
 "use client";
 
-import React, { use, useCallback, useEffect, useState } from "react";
+import React, { use, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowLeft,
+  ArrowUp,
   Bell,
   BellRing,
   Check,
@@ -21,9 +22,12 @@ import {
   fetchRouteSchedule,
 } from "@/lib/api";
 import {
+  computeTelemetryAgeSec,
   createInitialLifecycleState,
   formatSignalAgeLabel,
+  logSelectedBusSignal,
   reduceBusLifecycle,
+  saveCachedPingHistory,
   type BusTrackerLifecycleState,
 } from "@/lib/busLifecycle";
 import { requestNotificationPermission } from "@/lib/alerts";
@@ -31,7 +35,7 @@ import { formatRouteTitle, formatStopName } from "@/lib/formatTransit";
 import { LiveRouteTimeline } from "@/components/bus/LiveRouteTimeline";
 import { SmartBusMap } from "@/components/map/SmartBusMap";
 import { NotificationsDrawer } from "@/components/modals/NotificationsDrawer";
-import { BusStopsTimelineResponse } from "@/types/transit";
+import { BusStopsTimelineResponse, BusTelemetry } from "@/types/transit";
 
 export default function BusDetailsPage({
   params,
@@ -50,15 +54,24 @@ export default function BusDetailsPage({
   } = useTransit();
 
   const decodedId = id.map(decodeURIComponent).join("/");
-  const contextBus = getBusById(decodedId) ?? null;
+  const getBusByIdRef = useRef(getBusById);
+  getBusByIdRef.current = getBusById;
 
-  const [lifecycle, setLifecycle] = useState<BusTrackerLifecycleState>(() =>
-    createInitialLifecycleState(contextBus)
+  const [lifecycle, setLifecycle] = useState<BusTrackerLifecycleState>(() => {
+    const seed = getBusById(decodedId) ?? null;
+    const init = createInitialLifecycleState(seed, Date.now());
+    if (seed) saveCachedPingHistory(seed.id, init.pingTimestampsMs);
+    return init;
+  });
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+  const [initialFetchDone, setInitialFetchDone] = useState(
+    Boolean(lifecycle.bus)
   );
-  const [initialFetchDone, setInitialFetchDone] = useState(Boolean(contextBus));
   const [notifOpen, setNotifOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [timeline, setTimeline] = useState<BusStopsTimelineResponse | null>(null);
+  const [timeline, setTimeline] = useState<BusStopsTimelineResponse | null>(
+    null
+  );
   const [timelineLoading, setTimelineLoading] = useState(true);
   const [timelineError, setTimelineError] = useState(false);
   const [upcomingDepartures, setUpcomingDepartures] = useState<string[] | null>(
@@ -66,35 +79,73 @@ export default function BusDetailsPage({
   );
   const [loadingDepartures, setLoadingDepartures] = useState(false);
 
-  // Poll telemetry with strict 3-state hysteresis (LIVE / SIGNAL_LOST / TRIP_ENDED)
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const jumpToNextStopRef = useRef<() => void>(() => {});
+  const [nextStopOffscreen, setNextStopOffscreen] = useState(false);
+
+  const handleNextStopOffscreenChange = useCallback(
+    (offscreen: boolean, jumpFn: () => void) => {
+      jumpToNextStopRef.current = jumpFn;
+      setNextStopOffscreen(offscreen);
+    },
+    []
+  );
+
+  // 1s wall-clock ticker for accurate live signal age from telemetry timestamp
   useEffect(() => {
+    const timer = setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Poll telemetry: 5s while LIVE, 10s while SIGNAL_LOST, jumps back to LIVE on fresh ping
+  const currentPhase = lifecycle.phase;
+  useEffect(() => {
+    if (currentPhase === "TRIP_ENDED") return;
     let active = true;
 
     const pollBus = async () => {
       const outcome = await fetchBusDetailsWithOutcome(decodedId);
       if (!active) return;
-      setLifecycle((prev) => reduceBusLifecycle(prev, outcome));
+      const pollNowMs = Date.now();
+      setNowTickMs(pollNowMs);
+      setLifecycle((prev) => {
+        const next = reduceBusLifecycle(prev, { ...outcome, nowMs: pollNowMs });
+        if (outcome.kind === "telemetry") {
+          saveCachedPingHistory(outcome.bus.id, next.pingTimestampsMs);
+          logSelectedBusSignal(outcome.bus, next, pollNowMs);
+        }
+        return next;
+      });
       setInitialFetchDone(true);
     };
 
     void pollBus();
+    const intervalMs = currentPhase === "SIGNAL_LOST" ? 10_000 : 5_000;
     const timer = setInterval(() => {
       void pollBus();
-    }, 5000);
+    }, intervalMs);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [decodedId]);
+  }, [decodedId, currentPhase]);
 
-  const bus = lifecycle.bus ?? contextBus ?? null;
+  const bus = lifecycle.bus ?? getBusByIdRef.current(decodedId) ?? null;
   const phase = lifecycle.phase;
 
+  const latestBusRef = useRef<BusTelemetry | null>(bus);
+  latestBusRef.current = bus;
+
   const loadStopsTimeline = useCallback(async () => {
-    const targetId = bus?.id ?? decodedId;
+    const targetId = latestBusRef.current?.id ?? decodedId;
     setTimelineLoading(true);
     setTimelineError(false);
-    const res = await fetchBusStopsTimeline(targetId, bus ?? undefined);
+    const res = await fetchBusStopsTimeline(
+      targetId,
+      latestBusRef.current ?? undefined
+    );
     if (res) {
       setTimeline(res);
       setTimelineError(res.stops.length === 0);
@@ -102,12 +153,16 @@ export default function BusDetailsPage({
       setTimelineError(true);
     }
     setTimelineLoading(false);
-  }, [bus, decodedId]);
+  }, [decodedId]);
 
+  const lastPingTsMs = lifecycle.lastKnownTimestampMs;
   useEffect(() => {
     let active = true;
-    const targetId = bus?.id ?? decodedId;
-    void fetchBusStopsTimeline(targetId, bus ?? undefined).then((res) => {
+    const targetId = latestBusRef.current?.id ?? decodedId;
+    void fetchBusStopsTimeline(
+      targetId,
+      latestBusRef.current ?? undefined
+    ).then((res) => {
       if (!active) return;
       if (res) {
         setTimeline(res);
@@ -120,7 +175,7 @@ export default function BusDetailsPage({
     return () => {
       active = false;
     };
-  }, [bus, decodedId]);
+  }, [decodedId, lastPingTsMs]);
 
   const handleFindNextBusOnRoute = async () => {
     if (!bus) return;
@@ -171,11 +226,10 @@ export default function BusDetailsPage({
   const cleanNextStop = formatStopName(bus.nextStop);
   const isAlertSet = notifiedBusIds.includes(bus.id);
   const hasUnreadBell = reports.length > 0 || notifiedBusIds.length > 0;
-  const ageSec = bus.gpsAgeSeconds ?? 0;
-  const actualDelay =
-    typeof bus.actualDelayMins === "number" && bus.actualDelayMins > 0
-      ? bus.actualDelayMins
-      : null;
+  const ageSec =
+    lifecycle.lastKnownTimestampMs > 0
+      ? computeTelemetryAgeSec(lifecycle.lastKnownTimestampMs, nowTickMs)
+      : lifecycle.lastComputedAgeSec;
 
   const finalStopName = formatStopName(
     timeline?.stops[timeline.stops.length - 1]?.name ??
@@ -229,11 +283,6 @@ export default function BusDetailsPage({
           </button>
 
           <div className="flex items-center gap-2">
-            {lifecycle.reconnecting && (
-              <span className="pointer-events-auto rounded-pill border border-delay/40 bg-surface px-3 py-1 text-[11px] font-semibold text-delay shadow-float">
-                Reconnecting...
-              </span>
-            )}
             <button
               type="button"
               onClick={toggleTheme}
@@ -264,194 +313,157 @@ export default function BusDetailsPage({
         </div>
       </div>
 
-      {/* Bottom Half (mobile) / Left Details + Timeline Panel (desktop) */}
-      <div className="relative z-20 -mt-3 flex min-h-0 flex-1 flex-col rounded-t-[16px] border-t border-line bg-surface px-4 pt-3 shadow-float md:order-1 md:mt-0 md:h-full md:w-[400px] md:flex-none md:rounded-none md:border-t-0 md:border-r md:border-line">
-        <div className="mx-auto mb-3 h-1 w-10 shrink-0 rounded-full bg-line md:hidden" />
+      {/* Bottom Half (mobile) / Left Details + Timeline Panel (desktop, 380-400px) */}
+      <div className="relative z-20 -mt-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-t-[16px] border-t border-line bg-surface shadow-float md:order-1 md:mt-0 md:h-full md:w-[400px] md:flex-none md:rounded-none md:border-t-0 md:border-r md:border-line">
+        {/* Pinned Header */}
+        <header className="shrink-0 border-b border-line bg-surface px-4 pt-3 pb-3">
+          <div className="mx-auto mb-2.5 h-1 w-10 rounded-full bg-line md:hidden" />
 
-        <div className="thin-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5 pb-3">
-          {/* Header Row: route chip + wrapped 2-line destination + Next stop below */}
-          <div className="flex items-start gap-3">
-            <div className="flex h-8 w-[56px] shrink-0 items-center justify-center rounded-chip bg-brand px-1.5 text-[14px] font-bold text-white tabular-nums">
+          {/* Route chip + Single compact Signal State chip */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex h-7 min-w-[48px] max-w-[84px] shrink-0 items-center justify-center rounded-chip bg-brand px-2 text-[13px] font-bold text-white tabular-nums">
               <span className="truncate">{bus.routeNumber || "BUS"}</span>
             </div>
 
-            <div className="min-w-0 flex-1">
-              <h1 className="break-words text-[16px] font-semibold leading-snug text-ink">
-                {cleanRouteTitle}
-              </h1>
-              <p className="mt-1 text-[13px] text-muted">
-                Next stop:{" "}
-                <span className="font-semibold text-ink">{cleanNextStop}</span>
-              </p>
-              <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-muted tabular-nums">
-                {phase === "LIVE" && (
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-live">
-                    <span className="h-2 w-2 rounded-full bg-live animate-pulse" />
-                    Live • {formatSignalAgeLabel(ageSec)}
-                  </span>
-                )}
-                {phase === "SIGNAL_LOST" && (
-                  <span className="font-semibold text-delay">
-                    Last seen {formatSignalAgeLabel(ageSec)}
-                  </span>
-                )}
-                {bus.scheduledEndIST && (
-                  <span>Ends {bus.scheduledEndIST}</span>
-                )}
-              </div>
-            </div>
+            {phase === "LIVE" && (
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-pill border border-live/30 bg-live/10 px-2.5 py-0.5 text-[11px] font-semibold text-live">
+                <span className="h-1.5 w-1.5 rounded-full bg-live animate-pulse" />
+                <span>Live</span>
+              </span>
+            )}
+            {phase === "SIGNAL_LOST" && (
+              <span className="inline-flex shrink-0 items-center rounded-pill border border-delay/40 bg-delay/10 px-2.5 py-0.5 text-[11px] font-semibold text-delay tabular-nums">
+                Signal lost · {formatSignalAgeLabel(ageSec)}
+              </span>
+            )}
+            {phase === "TRIP_ENDED" && (
+              <span className="inline-flex shrink-0 items-center rounded-pill border border-line bg-subtle px-2.5 py-0.5 text-[11px] font-semibold text-muted">
+                Trip ended
+              </span>
+            )}
           </div>
 
-          {/* State Banner: Neutral Amber for SIGNAL_LOST, Calm Grey for TRIP_ENDED */}
+          {/* Route title (max 2 lines, no "towards ...") */}
+          <h1 className="mt-2 line-clamp-2 text-[15px] font-semibold leading-snug text-ink">
+            {cleanRouteTitle}
+          </h1>
+
+          {/* Next stop + Ends time on the same row as small grey text */}
+          <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-muted tabular-nums">
+            <span className="min-w-0 truncate">Next: {cleanNextStop}</span>
+            {bus.scheduledEndIST && (
+              <span className="shrink-0">Ends {bus.scheduledEndIST}</span>
+            )}
+          </div>
+
           {phase === "SIGNAL_LOST" && (
-            <div className="rounded-card border border-delay/40 bg-subtle px-3.5 py-2.5 text-[12px] text-ink">
-              <p className="font-semibold text-delay">
-                Signal lost • Last seen {formatSignalAgeLabel(ageSec)}
-              </p>
-              <p className="mt-0.5 text-muted">
-                Bus position and ETAs are held from last known signal while polling
-                continues.
-              </p>
-            </div>
+            <p className="mt-0.5 text-[11px] text-muted">ETAs are last known</p>
           )}
+        </header>
 
-          {phase === "TRIP_ENDED" && (
-            <div className="rounded-card border border-line bg-subtle p-4 text-ink">
-              <p className="text-[15px] font-semibold text-ink">
-                Trip ended
-                {bus.scheduledEndIST ? ` at ${bus.scheduledEndIST}` : ""}
-              </p>
-              <p className="mt-1 text-[13px] text-muted">
-                Final stop: <span className="font-medium text-ink">{finalStopName}</span>
-              </p>
-              <button
-                type="button"
-                onClick={() => void handleFindNextBusOnRoute()}
-                disabled={loadingDepartures}
-                className="mt-3 inline-flex min-h-[44px] items-center gap-2 rounded-card border border-line bg-surface px-3.5 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-canvas"
-              >
-                {loadingDepartures ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-brand" />
-                ) : (
-                  <Clock className="h-4 w-4 text-brand" />
-                )}
-                <span>Find next bus on this route</span>
-              </button>
-
-              {upcomingDepartures && (
-                <div className="mt-3 border-t border-line pt-2.5">
-                  <p className="mb-1.5 text-[12px] font-medium text-muted">
-                    Upcoming scheduled departures (IST)
-                  </p>
-                  {upcomingDepartures.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5">
-                      {upcomingDepartures.map((dep) => (
-                        <span
-                          key={dep}
-                          className="rounded-chip border border-line bg-surface px-2.5 py-1 text-[12px] font-semibold text-ink tabular-nums"
-                        >
-                          {dep}
-                        </span>
-                      ))}
-                    </div>
+        {/* Single Scroll Container + floating Jump to next stop button */}
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div
+            ref={scrollContainerRef}
+            className="thin-scrollbar min-h-0 flex-1 overflow-y-auto px-4 pt-3 pb-4"
+          >
+            {phase === "TRIP_ENDED" && (
+              <div className="mb-3 rounded-card border border-line bg-subtle p-4 text-ink">
+                <p className="text-[15px] font-semibold text-ink">
+                  Trip ended
+                  {bus.scheduledEndIST ? ` at ${bus.scheduledEndIST}` : ""}
+                </p>
+                <p className="mt-1 text-[13px] text-muted">
+                  Final stop:{" "}
+                  <span className="font-medium text-ink">{finalStopName}</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleFindNextBusOnRoute()}
+                  disabled={loadingDepartures}
+                  className="mt-3 inline-flex min-h-[44px] items-center gap-2 rounded-card border border-line bg-surface px-3.5 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-canvas"
+                >
+                  {loadingDepartures ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-brand" />
                   ) : (
-                    <p className="text-[12px] text-muted">
-                      No upcoming departures found for this route right now.
-                    </p>
+                    <Clock className="h-4 w-4 text-brand" />
                   )}
-                </div>
-              )}
-            </div>
-          )}
+                  <span>Find next bus on this route</span>
+                </button>
 
-          {/* LIVE Telemetry Metrics ONLY shown in LIVE state (no confidence %, no High badge) */}
-          {phase === "LIVE" && (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between rounded-card border border-line bg-canvas p-3.5">
-                <div>
-                  <span className="block text-[12px] font-medium text-muted">
-                    Estimated arrival
-                  </span>
-                  <p className="mt-0.5 text-[18px] font-bold tracking-tight text-ink tabular-nums">
-                    {lifecycle.isStoppedConfirmed
-                      ? "Stopped"
-                      : `Arriving in ${bus.etaMinutes} min`}
-                  </p>
-                </div>
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-card border border-line bg-surface text-brand shadow-card">
-                  <Clock className="h-5 w-5" />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div className="rounded-card border border-line bg-canvas px-2.5 py-2.5 text-center">
-                  <span className="block text-[11px] font-medium text-muted">
-                    Speed
-                  </span>
-                  <span className="mt-1 block text-[14px] font-bold text-ink tabular-nums">
-                    {lifecycle.isStoppedConfirmed
-                      ? "Stopped"
-                      : `${bus.speedKmh} km/h`}
-                  </span>
-                </div>
-
-                <div className="rounded-card border border-line bg-canvas px-2.5 py-2.5 text-center">
-                  <span className="block text-[11px] font-medium text-muted">
-                    Distance
-                  </span>
-                  <span className="mt-1 block text-[14px] font-bold text-ink tabular-nums">
-                    {bus.distanceKm.toFixed(1)} km
-                  </span>
-                </div>
-
-                {actualDelay !== null && (
-                  <div className="rounded-card border border-line bg-canvas px-2.5 py-2.5 text-center">
-                    <span className="block text-[11px] font-medium text-muted">
-                      Status
-                    </span>
-                    <span className="mt-1 block text-[13px] font-bold text-heavy tabular-nums">
-                      Delayed {actualDelay} min
-                    </span>
+                {upcomingDepartures && (
+                  <div className="mt-3 border-t border-line pt-2.5">
+                    <p className="mb-1.5 text-[12px] font-medium text-muted">
+                      Upcoming scheduled departures (IST)
+                    </p>
+                    {upcomingDepartures.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {upcomingDepartures.map((dep) => (
+                          <span
+                            key={dep}
+                            className="rounded-chip border border-line bg-surface px-2.5 py-1 text-[12px] font-semibold text-ink tabular-nums"
+                          >
+                            {dep}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[12px] text-muted">
+                        No upcoming departures found for this route right now.
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
-            </div>
-          )}
+            )}
 
-          {/* Route Stop Timeline */}
-          {timelineError && (!timeline || timeline.stops.length === 0) ? (
-            <div className="rounded-card border border-line bg-canvas p-4 text-center">
-              <p className="text-[13px] font-semibold text-ink">
-                Stop list unavailable
-              </p>
-              <button
-                type="button"
-                onClick={() => void loadStopsTimeline()}
-                className="mt-2 inline-flex min-h-[40px] items-center gap-1.5 rounded-chip border border-line bg-surface px-3 text-[12px] font-semibold text-ink hover:bg-subtle"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Retry</span>
-              </button>
-            </div>
-          ) : (
-            <LiveRouteTimeline
-              timeline={
-                timeline && phase === "SIGNAL_LOST"
-                  ? { ...timeline, status: "signal_lost" }
-                  : timeline && phase === "TRIP_ENDED"
-                    ? { ...timeline, status: "trip_ended" }
-                    : timeline
-              }
-              bus={bus}
-              loading={timelineLoading}
-              onRetry={() => void loadStopsTimeline()}
-            />
+            {timelineError && (!timeline || timeline.stops.length === 0) ? (
+              <div className="rounded-card border border-line bg-canvas p-4 text-center">
+                <p className="text-[13px] font-semibold text-ink">
+                  Stop list unavailable
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void loadStopsTimeline()}
+                  className="mt-2 inline-flex min-h-[40px] items-center gap-1.5 rounded-chip border border-line bg-surface px-3 text-[12px] font-semibold text-ink hover:bg-subtle"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            ) : (
+              <LiveRouteTimeline
+                timeline={
+                  timeline && phase === "SIGNAL_LOST"
+                    ? { ...timeline, status: "signal_lost" }
+                    : timeline && phase === "TRIP_ENDED"
+                      ? { ...timeline, status: "trip_ended" }
+                      : timeline
+                }
+                bus={bus}
+                loading={timelineLoading}
+                onRetry={() => void loadStopsTimeline()}
+                scrollContainerRef={scrollContainerRef}
+                onNextStopOffscreenChange={handleNextStopOffscreenChange}
+              />
+            )}
+          </div>
+
+          {nextStopOffscreen && phase !== "TRIP_ENDED" && (
+            <button
+              type="button"
+              onClick={() => jumpToNextStopRef.current()}
+              className="absolute bottom-3 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-pill border border-line bg-surface px-3.5 py-1.5 text-[12px] font-semibold text-ink shadow-float transition-colors hover:bg-subtle"
+            >
+              <ArrowUp className="h-3.5 w-3.5 text-brand" />
+              <span>Jump to next stop</span>
+            </button>
           )}
         </div>
 
-        {/* Full-Width 48px Notify CTA (visible in LIVE or SIGNAL_LOST, hidden in TRIP_ENDED, 16px bottom margin) */}
+        {/* Pinned 48px Notify CTA with 16px padding so it never covers the last stop */}
         {phase !== "TRIP_ENDED" && (
-          <div className="mb-4 mt-2 shrink-0">
+          <div className="shrink-0 border-t border-line bg-surface p-4">
             <button
               type="button"
               onClick={() => void handleToggleNotify()}

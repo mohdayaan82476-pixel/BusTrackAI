@@ -74,7 +74,9 @@ export function NotificationsDrawer({
                         Arrival alert • Bus {bus.routeNumber}
                       </p>
                       <p className="text-[11px] text-muted tabular-nums">
-                        {bus.etaMinutes} min away from {formatStopName(bus.nextStop)}
+                        {bus.etaMinutes === null
+                          ? `ETA — · ${formatStopName(bus.nextStop)}`
+                          : `${bus.etaMinutes} min away from ${formatStopName(bus.nextStop)}`}
                       </p>
                     </div>
                   </div>

@@ -184,7 +184,13 @@ export function RoutesTabView() {
                       </span>
                       <span className="inline-flex shrink-0 items-center gap-1 font-semibold text-ink">
                         <Clock className="h-3.5 w-3.5 text-muted" />
-                        <span>{Math.max(1, Math.round(bus.etaMinutes))} min</span>
+                        <span>
+                          {bus.etaMinutes === null
+                            ? "—"
+                            : bus.etaMinutes <= 0
+                              ? "Arriving"
+                              : `${Math.round(bus.etaMinutes)} min`}
+                        </span>
                         <ChevronRight className="h-3.5 w-3.5 text-muted" />
                       </span>
                     </div>

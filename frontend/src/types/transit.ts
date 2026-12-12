@@ -44,7 +44,7 @@ export interface BusTelemetry {
   serviceType?: ServiceType;
   isNightService?: boolean;
   distanceKm: number;
-  etaMinutes: number;
+  etaMinutes: number | null;
   delayMinutes: number;
   statusLabel: string;
   severity: BusStatusSeverity;
@@ -70,6 +70,7 @@ export interface BusTelemetry {
   mlPredictedDelayMins?: number;
   congestionLevel?: "Low" | "Moderate" | "High";
   mlConfidence?: number;
+  stale?: boolean;
 }
 
 export interface RouteSummary {
@@ -234,9 +235,6 @@ export interface BusStopTimelineItem {
   scheduledTime?: string | null;
   predictedArrivalTime?: string | null;
   isRealtimePrediction?: boolean;
-  delayMinutes?: number | null;
-  isEstimated?: boolean;
-  shapeDistKm?: number | null;
 }
 
 export interface BusStopsTimelineResponse {
@@ -249,12 +247,11 @@ export interface BusStopsTimelineResponse {
   statusMessage?: string | null;
   gpsAgeSeconds?: number | null;
   isBusStopped?: boolean;
-  smoothedSpeedKmh?: number | null;
-  busShapeDistKm?: number | null;
   currentStopIndex: number;
   progressRatio: number;
   mlPredictedDelayMins: number;
   stops: BusStopTimelineItem[];
+  stale?: boolean;
 }
 
 export interface TripPlanBusResult {

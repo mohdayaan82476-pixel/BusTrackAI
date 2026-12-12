@@ -45,7 +45,12 @@ export const BusCard = memo(function BusCard({
     statusColorClass = "text-delay";
   }
 
-  const etaMins = Math.max(1, Math.round(bus.etaMinutes || 1));
+  const etaLabel =
+    bus.etaMinutes === null || !Number.isFinite(bus.etaMinutes)
+      ? "—"
+      : bus.etaMinutes <= 0
+        ? "Arriving"
+        : `${Math.round(bus.etaMinutes)} min`;
 
   return (
     <button
@@ -72,7 +77,7 @@ export const BusCard = memo(function BusCard({
       {/* Row 1, Col 3: Right-aligned ETA (18px bold) */}
       <div className="self-start text-right">
         <span className="whitespace-nowrap text-[18px] font-bold leading-tight text-ink tabular-nums">
-          {etaMins} min
+          {etaLabel}
         </span>
       </div>
 

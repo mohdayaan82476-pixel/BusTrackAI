@@ -1,14 +1,13 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  ArrowUp,
   BellRing,
   CalendarClock,
   Check,
   Clock,
-  ExternalLink,
   Loader2,
   RefreshCw,
 } from "lucide-react";
@@ -19,9 +18,12 @@ import {
   fetchRouteSchedule,
 } from "@/lib/api";
 import {
+  computeTelemetryAgeSec,
   createInitialLifecycleState,
   formatSignalAgeLabel,
+  logSelectedBusSignal,
   reduceBusLifecycle,
+  saveCachedPingHistory,
   type BusTrackerLifecycleState,
 } from "@/lib/busLifecycle";
 import { requestNotificationPermission } from "@/lib/alerts";
@@ -48,13 +50,16 @@ export function InlineBusDetailView({
   onBack,
   onRoutePathReady,
 }: InlineBusDetailViewProps) {
-  const router = useRouter();
   const { getBusById, notifiedBusIds, toggleNotifyBus } = useTransit();
 
-  const initialBus = busId ? getBusById(busId) ?? null : null;
+  // Keep latest getBusById in a ref so fleet updates never wipe detail lifecycle/scroll
+  const getBusByIdRef = useRef(getBusById);
+  getBusByIdRef.current = getBusById;
+
   const [lifecycle, setLifecycle] = useState<BusTrackerLifecycleState>(() =>
-    createInitialLifecycleState(initialBus)
+    createInitialLifecycleState(busId ? getBusById(busId) ?? null : null)
   );
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
   const [timeline, setTimeline] = useState<BusStopsTimelineResponse | null>(null);
   const [timelineLoading, setTimelineLoading] = useState(true);
   const [timelineError, setTimelineError] = useState(false);
@@ -65,38 +70,76 @@ export function InlineBusDetailView({
     null
   );
 
-  // Sync initial selection when busId changes
+  // Single scroll container + offscreen state for "Jump to next stop"
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const jumpToNextStopRef = useRef<() => void>(() => {});
+  const [nextStopOffscreen, setNextStopOffscreen] = useState(false);
+
+  const handleNextStopOffscreenChange = useCallback(
+    (offscreen: boolean, jumpFn: () => void) => {
+      jumpToNextStopRef.current = jumpFn;
+      setNextStopOffscreen(offscreen);
+    },
+    []
+  );
+
+  // Reset state strictly when mode or selected busId changes
   useEffect(() => {
     if (mode !== "live" || !busId) return;
-    const seed = getBusById(busId) ?? null;
-    setLifecycle(createInitialLifecycleState(seed));
+    const seed = getBusByIdRef.current(busId) ?? null;
+    const initial = createInitialLifecycleState(seed, Date.now());
+    if (seed) {
+      saveCachedPingHistory(seed.id, initial.pingTimestampsMs);
+    }
+    setLifecycle(initial);
     setTimeline(null);
     setTimelineLoading(true);
     setTimelineError(false);
     setNextBusModalList(null);
-  }, [mode, busId, getBusById]);
+    setNextStopOffscreen(false);
+  }, [mode, busId]);
 
-  // Poll live telemetry through 3-state hysteresis reducer
+  // 1s wall-clock ticker so displayed signal age stays accurate from telemetry timestamp
   useEffect(() => {
     if (mode !== "live" || !busId) return;
+    const timer = setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [mode, busId]);
+
+  // Adaptive polling: 5s while LIVE, 10s while SIGNAL_LOST (jumps straight back to LIVE on fresh ping)
+  const currentPhase = lifecycle.phase;
+  useEffect(() => {
+    if (mode !== "live" || !busId || currentPhase === "TRIP_ENDED") return;
     let active = true;
 
     const poll = async () => {
       const outcome = await fetchBusDetailsWithOutcome(busId);
       if (!active) return;
-      setLifecycle((prev) => reduceBusLifecycle(prev, outcome));
+      const pollNowMs = Date.now();
+      setNowTickMs(pollNowMs);
+      setLifecycle((prev) => {
+        const next = reduceBusLifecycle(prev, { ...outcome, nowMs: pollNowMs });
+        if (outcome.kind === "telemetry") {
+          saveCachedPingHistory(outcome.bus.id, next.pingTimestampsMs);
+          logSelectedBusSignal(outcome.bus, next, pollNowMs);
+        }
+        return next;
+      });
     };
 
     void poll();
+    const intervalMs = currentPhase === "SIGNAL_LOST" ? 10_000 : 5_000;
     const timer = setInterval(() => {
       void poll();
-    }, 5000);
+    }, intervalMs);
 
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [mode, busId]);
+  }, [mode, busId, currentPhase]);
 
   // Fetch scheduled route details when opening a Scheduled route
   useEffect(() => {
@@ -139,42 +182,47 @@ export function InlineBusDetailView({
     };
   }, [mode, routeIdOrNumber, onRoutePathReady]);
 
-  const loadStopsTimeline = async () => {
+  const latestBusRef = useRef<BusTelemetry | null>(lifecycle.bus);
+  latestBusRef.current = lifecycle.bus;
+
+  const loadStopsTimeline = useCallback(async () => {
     if (!busId) return;
     setTimelineLoading(true);
     setTimelineError(false);
     const res = await fetchBusStopsTimeline(
       busId,
-      lifecycle.bus ?? undefined
+      latestBusRef.current ?? undefined
     );
-    if (res && res.stops.length > 0) {
-      setTimeline(res);
-    } else if (res) {
+    if (res) {
       setTimeline(res);
       setTimelineError(res.stops.length === 0);
     } else {
       setTimelineError(true);
     }
     setTimelineLoading(false);
-  };
+  }, [busId]);
 
+  // Refresh stop timeline on open and when a genuinely new telemetry ping timestamp arrives
+  const lastPingTsMs = lifecycle.lastKnownTimestampMs;
   useEffect(() => {
     if (mode !== "live" || !busId) return;
     let active = true;
-    void fetchBusStopsTimeline(busId, lifecycle.bus ?? undefined).then((res) => {
-      if (!active) return;
-      if (res) {
-        setTimeline(res);
-        setTimelineError(res.stops.length === 0);
-      } else {
-        setTimelineError(true);
+    void fetchBusStopsTimeline(busId, latestBusRef.current ?? undefined).then(
+      (res) => {
+        if (!active) return;
+        if (res) {
+          setTimeline(res);
+          setTimelineError(res.stops.length === 0);
+        } else {
+          setTimelineError(true);
+        }
+        setTimelineLoading(false);
       }
-      setTimelineLoading(false);
-    });
+    );
     return () => {
       active = false;
     };
-  }, [mode, busId, lifecycle.bus]);
+  }, [mode, busId, lastPingTsMs]);
 
   if (mode === "scheduled") {
     const title = schedRoute
@@ -186,12 +234,12 @@ export function InlineBusDetailView({
       : routeIdOrNumber ?? "Scheduled Route";
 
     return (
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
         <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-2.5">
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-chip px-2 text-[13px] font-semibold text-ink hover:bg-subtle"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-chip px-1.5 text-[13px] font-semibold text-ink hover:bg-subtle"
           >
             <ArrowLeft className="h-4 w-4" />
             <span>Back to list</span>
@@ -201,7 +249,10 @@ export function InlineBusDetailView({
           </span>
         </div>
 
-        <div className="thin-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          className="thin-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto p-4"
+        >
           {timelineLoading ? (
             <div className="flex items-center gap-2 py-6 text-[13px] text-muted">
               <Loader2 className="h-4 w-4 animate-spin text-brand" />
@@ -215,21 +266,21 @@ export function InlineBusDetailView({
             </div>
           ) : (
             <>
-              <div className="flex items-start gap-3">
-                <div className="flex h-8 w-[56px] shrink-0 items-center justify-center rounded-chip bg-brand px-1.5 text-[14px] font-bold text-white tabular-nums">
-                  <span className="truncate">{schedRoute.routeNumber}</span>
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <div className="flex h-7 min-w-[48px] max-w-[76px] shrink-0 items-center justify-center rounded-chip bg-brand px-2 text-[13px] font-bold text-white tabular-nums">
+                    <span className="truncate">{schedRoute.routeNumber}</span>
+                  </div>
                 </div>
-                <div className="min-w-0 flex-1">
-                  <h2 className="break-words text-[15px] font-semibold leading-snug text-ink">
-                    {title}
-                  </h2>
-                  {schedRoute.firstBusTime && schedRoute.lastBusTime && (
-                    <p className="mt-1 text-[12px] text-muted tabular-nums">
-                      Service hours: {schedRoute.firstBusTime} –{" "}
-                      {schedRoute.lastBusTime}
-                    </p>
-                  )}
-                </div>
+                <h2 className="line-clamp-2 text-[15px] font-semibold leading-snug text-ink">
+                  {title}
+                </h2>
+                {schedRoute.firstBusTime && schedRoute.lastBusTime && (
+                  <p className="text-[12px] text-muted tabular-nums">
+                    Service hours: {schedRoute.firstBusTime} –{" "}
+                    {schedRoute.lastBusTime}
+                  </p>
+                )}
               </div>
 
               {schedRoute.upcomingDeparturesIST.length > 0 && (
@@ -251,33 +302,23 @@ export function InlineBusDetailView({
                 </div>
               )}
 
-              <div className="rounded-card border border-line bg-canvas p-3.5">
-                <div className="mb-2.5 flex items-center justify-between">
-                  <h3 className="text-[13px] font-semibold text-ink">
-                    Route stops
-                  </h3>
-                  <span className="text-[11px] font-medium text-muted tabular-nums">
-                    {schedRoute.stops.length} stops
-                  </span>
-                </div>
-                <div className="space-y-2">
-                  {schedRoute.stops.map((st, idx) => (
-                    <div
-                      key={`${st.id}-${idx}`}
-                      className="flex items-center justify-between gap-2 text-[12px]"
-                    >
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span className="h-2 w-2 shrink-0 rounded-full bg-brand" />
-                        <span className="truncate font-medium text-ink">
-                          {formatStopName(st.name)}
-                        </span>
-                      </div>
-                      <span className="shrink-0 text-muted tabular-nums">
-                        +{st.etaMinutes ?? idx * 2}m
+              <div className="space-y-2 pt-1">
+                {schedRoute.stops.map((st, idx) => (
+                  <div
+                    key={`${st.id}-${idx}`}
+                    className="flex items-center justify-between gap-2 text-[12px]"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-brand" />
+                      <span className="truncate font-medium text-ink">
+                        {formatStopName(st.name)}
                       </span>
                     </div>
-                  ))}
-                </div>
+                    <span className="shrink-0 text-muted tabular-nums">
+                      +{st.etaMinutes ?? idx * 2}m
+                    </span>
+                  </div>
+                ))}
               </div>
             </>
           )}
@@ -291,12 +332,12 @@ export function InlineBusDetailView({
 
   if (!bus) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
         <div className="flex shrink-0 items-center border-b border-line px-4 py-2.5">
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-chip px-2 text-[13px] font-semibold text-ink hover:bg-subtle"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-chip px-1.5 text-[13px] font-semibold text-ink hover:bg-subtle"
           >
             <ArrowLeft className="h-4 w-4" />
             <span>Back to list</span>
@@ -311,195 +352,173 @@ export function InlineBusDetailView({
   }
 
   const { title } = formatRouteTitle(bus.routeName, bus.origin, bus.destination);
-  const ageSec = bus.gpsAgeSeconds ?? 0;
+  const ageSec =
+    lifecycle.lastKnownTimestampMs > 0
+      ? computeTelemetryAgeSec(lifecycle.lastKnownTimestampMs, nowTickMs)
+      : lifecycle.lastComputedAgeSec;
   const isAlertSet = notifiedBusIds.includes(bus.id);
-  const actualDelay =
-    typeof bus.actualDelayMins === "number" && bus.actualDelayMins > 0
-      ? bus.actualDelayMins
-      : null;
+  const cleanNextStop = formatStopName(bus.nextStop);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {/* Top Bar */}
-      <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-2.5">
-        <button
-          type="button"
-          onClick={onBack}
-          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-chip px-2 text-[13px] font-semibold text-ink hover:bg-subtle"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          <span>Back to list</span>
-        </button>
-
-        <div className="flex items-center gap-2">
-          {lifecycle.reconnecting && (
-            <span className="rounded-pill border border-delay/40 bg-subtle px-2.5 py-0.5 text-[11px] font-semibold text-delay">
-              Reconnecting...
-            </span>
-          )}
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
+      {/* Pinned Header: Back + Route chip & single State chip + 2-line title + Next/Ends row */}
+      <header className="shrink-0 border-b border-line bg-surface px-4 pt-2 pb-3">
+        <div className="mb-2 flex items-center">
           <button
             type="button"
-            onClick={() => router.push(`/bus/${encodeURIComponent(bus.id)}`)}
-            className="inline-flex min-h-[36px] items-center gap-1 rounded-chip border border-line bg-canvas px-2.5 text-[12px] font-semibold text-ink hover:bg-subtle"
+            onClick={onBack}
+            className="inline-flex min-h-[32px] -ml-1.5 items-center gap-1.5 rounded-chip px-1.5 text-[13px] font-semibold text-ink hover:bg-subtle"
           >
-            <span>Expand</span>
-            <ExternalLink className="h-3 w-3" />
+            <ArrowLeft className="h-4 w-4" />
+            <span>Back to list</span>
           </button>
         </div>
-      </div>
 
-      <div className="thin-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
-        {/* Header: Route chip + wrapped 2-line title + Next stop cleanly below */}
-        <div className="flex items-start gap-3">
-          <div className="flex h-8 w-[56px] shrink-0 items-center justify-center rounded-chip bg-brand px-1.5 text-[14px] font-bold text-white tabular-nums">
+        {/* Route chip + Single compact Signal State chip */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex h-7 min-w-[48px] max-w-[84px] shrink-0 items-center justify-center rounded-chip bg-brand px-2 text-[13px] font-bold text-white tabular-nums">
             <span className="truncate">{bus.routeNumber || "BUS"}</span>
           </div>
-          <div className="min-w-0 flex-1">
-            <h2 className="break-words text-[15px] font-semibold leading-snug text-ink">
-              {title}
-            </h2>
-            <p className="mt-1 text-[12px] text-muted">
-              Next stop:{" "}
-              <span className="font-semibold text-ink">
-                {formatStopName(bus.nextStop)}
-              </span>
-            </p>
-            <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px] text-muted tabular-nums">
-              {phase === "LIVE" && (
-                <span className="inline-flex items-center gap-1 font-semibold text-live">
-                  <span className="h-2 w-2 rounded-full bg-live animate-pulse" />
-                  Live • {formatSignalAgeLabel(ageSec)}
-                </span>
-              )}
-              {phase === "SIGNAL_LOST" && (
-                <span className="font-semibold text-delay">
-                  Signal lost • Last seen {formatSignalAgeLabel(ageSec)}
-                </span>
-              )}
-              {bus.scheduledEndIST && (
-                <span>Ends {bus.scheduledEndIST}</span>
-              )}
-            </div>
-          </div>
+
+          {phase === "LIVE" && (
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-pill border border-live/30 bg-live/10 px-2.5 py-0.5 text-[11px] font-semibold text-live">
+              <span className="h-1.5 w-1.5 rounded-full bg-live animate-pulse" />
+              <span>Live</span>
+            </span>
+          )}
+          {phase === "SIGNAL_LOST" && (
+            <span className="inline-flex shrink-0 items-center rounded-pill border border-delay/40 bg-delay/10 px-2.5 py-0.5 text-[11px] font-semibold text-delay tabular-nums">
+              Signal lost · {formatSignalAgeLabel(ageSec)}
+            </span>
+          )}
+          {phase === "TRIP_ENDED" && (
+            <span className="inline-flex shrink-0 items-center rounded-pill border border-line bg-subtle px-2.5 py-0.5 text-[11px] font-semibold text-muted">
+              Trip ended
+            </span>
+          )}
         </div>
 
-        {/* Phase-specific Banners */}
+        {/* Route title (max 2 lines, no "towards ...") */}
+        <h2 className="mt-2 line-clamp-2 text-[15px] font-semibold leading-snug text-ink">
+          {title}
+        </h2>
+
+        {/* Next stop + Ends time on the same row as small grey text */}
+        <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-muted tabular-nums">
+          <span className="min-w-0 truncate">Next: {cleanNextStop}</span>
+          {bus.scheduledEndIST && (
+            <span className="shrink-0">Ends {bus.scheduledEndIST}</span>
+          )}
+        </div>
+
+        {/* Single calm note under next-stop when signal is lost */}
         {phase === "SIGNAL_LOST" && (
-          <div className="rounded-card border border-delay/40 bg-subtle px-3.5 py-2.5 text-[12px] text-ink">
-            <p className="font-semibold text-delay">
-              Signal lost • Last seen {formatSignalAgeLabel(ageSec)}
-            </p>
-            <p className="mt-0.5 text-muted">
-              Showing last known position and ETAs while reconnecting to GPS.
-            </p>
-          </div>
+          <p className="mt-0.5 text-[11px] text-muted">ETAs are last known</p>
         )}
+      </header>
 
-        {phase === "TRIP_ENDED" && (
-          <div className="rounded-card border border-line bg-subtle p-3.5 text-ink">
-            <p className="text-[14px] font-semibold text-ink">
-              Trip ended{bus.scheduledEndIST ? ` at ${bus.scheduledEndIST}` : ""}
-            </p>
-            <p className="mt-0.5 text-[12px] text-muted">
-              Final stop:{" "}
-              {formatStopName(
-                bus.stops[bus.stops.length - 1]?.name ?? bus.destination
-              )}
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                void fetchRouteSchedule(bus.routeId || bus.routeNumber).then(
-                  (sched) => {
-                    setNextBusModalList(sched?.upcomingDeparturesIST ?? []);
-                  }
-                );
-              }}
-              className="mt-2.5 inline-flex min-h-[40px] items-center gap-1.5 rounded-chip border border-line bg-surface px-3 py-1.5 text-[12px] font-semibold text-ink shadow-card hover:bg-canvas"
-            >
-              <Clock className="h-3.5 w-3.5 text-brand" />
-              <span>Find next bus on this route</span>
-            </button>
-            {nextBusModalList && (
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {nextBusModalList.length > 0 ? (
-                  nextBusModalList.map((dep) => (
-                    <span
-                      key={dep}
-                      className="rounded-chip border border-line bg-surface px-2 py-0.5 text-[11px] font-semibold tabular-nums"
-                    >
-                      {dep}
-                    </span>
-                  ))
-                ) : (
-                  <span className="text-[11px] text-muted">
-                    No remaining scheduled departures today.
-                  </span>
+      {/* Single Scroll Container + floating Jump to next stop button */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div
+          ref={scrollContainerRef}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="thin-scrollbar min-h-0 flex-1 overflow-y-auto px-4 pt-3 pb-4"
+        >
+          {phase === "TRIP_ENDED" && (
+            <div className="mb-3 rounded-card border border-line bg-subtle p-3.5 text-ink">
+              <p className="text-[14px] font-semibold text-ink">
+                Trip ended
+                {bus.scheduledEndIST ? ` at ${bus.scheduledEndIST}` : ""}
+              </p>
+              <p className="mt-0.5 text-[12px] text-muted">
+                Final stop:{" "}
+                {formatStopName(
+                  bus.stops[bus.stops.length - 1]?.name ?? bus.destination
                 )}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Metrics strictly gated by state */}
-        {phase === "LIVE" && (
-          <div className="grid grid-cols-3 gap-2">
-            <div className="rounded-card border border-line bg-canvas p-2.5 text-center">
-              <span className="block text-[11px] text-muted">Speed</span>
-              <span className="mt-0.5 block text-[14px] font-bold text-ink tabular-nums">
-                {lifecycle.isStoppedConfirmed ? "Stopped" : `${bus.speedKmh} km/h`}
-              </span>
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  void fetchRouteSchedule(bus.routeId || bus.routeNumber).then(
+                    (sched) => {
+                      setNextBusModalList(sched?.upcomingDeparturesIST ?? []);
+                    }
+                  );
+                }}
+                className="mt-2.5 inline-flex min-h-[40px] items-center gap-1.5 rounded-chip border border-line bg-surface px-3 py-1.5 text-[12px] font-semibold text-ink shadow-card hover:bg-canvas"
+              >
+                <Clock className="h-3.5 w-3.5 text-brand" />
+                <span>Find next bus on this route</span>
+              </button>
+              {nextBusModalList && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {nextBusModalList.length > 0 ? (
+                    nextBusModalList.map((dep) => (
+                      <span
+                        key={dep}
+                        className="rounded-chip border border-line bg-surface px-2 py-0.5 text-[11px] font-semibold tabular-nums"
+                      >
+                        {dep}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-[11px] text-muted">
+                      No remaining scheduled departures today.
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
-            <div className="rounded-card border border-line bg-canvas p-2.5 text-center">
-              <span className="block text-[11px] text-muted">Next stop</span>
-              <span className="mt-0.5 block text-[14px] font-bold text-ink tabular-nums">
-                {bus.distanceKm.toFixed(1)} km
-              </span>
-            </div>
-            {actualDelay !== null && (
-              <div className="rounded-card border border-line bg-canvas p-2.5 text-center">
-                <span className="block text-[11px] text-muted">Schedule</span>
-                <span className="mt-0.5 block text-[13px] font-bold text-heavy tabular-nums">
-                  Delayed {actualDelay} min
-                </span>
-              </div>
-            )}
-          </div>
-        )}
+          )}
 
-        {/* Stop List Timeline (never 0 stops when retryable) */}
-        {timelineError && (!timeline || timeline.stops.length === 0) ? (
-          <div className="rounded-card border border-line bg-canvas p-4 text-center">
-            <p className="text-[13px] font-semibold text-ink">
-              Stop list unavailable
-            </p>
-            <button
-              type="button"
-              onClick={() => void loadStopsTimeline()}
-              className="mt-2 inline-flex min-h-[40px] items-center gap-1.5 rounded-chip border border-line bg-surface px-3 text-[12px] font-semibold text-ink hover:bg-subtle"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>Retry</span>
-            </button>
-          </div>
-        ) : (
-          <LiveRouteTimeline
-            timeline={
-              timeline && phase === "SIGNAL_LOST"
-                ? { ...timeline, status: "signal_lost" }
-                : timeline && phase === "TRIP_ENDED"
-                  ? { ...timeline, status: "trip_ended" }
-                  : timeline
-            }
-            bus={bus}
-            loading={timelineLoading}
-          />
+          {timelineError && (!timeline || timeline.stops.length === 0) ? (
+            <div className="rounded-card border border-line bg-canvas p-4 text-center">
+              <p className="text-[13px] font-semibold text-ink">
+                Stop list unavailable
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadStopsTimeline()}
+                className="mt-2 inline-flex min-h-[40px] items-center gap-1.5 rounded-chip border border-line bg-surface px-3 text-[12px] font-semibold text-ink hover:bg-subtle"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Retry</span>
+              </button>
+            </div>
+          ) : (
+            <LiveRouteTimeline
+              timeline={
+                timeline && phase === "SIGNAL_LOST"
+                  ? { ...timeline, status: "signal_lost" }
+                  : timeline && phase === "TRIP_ENDED"
+                    ? { ...timeline, status: "trip_ended" }
+                    : timeline
+              }
+              bus={bus}
+              loading={timelineLoading}
+              onRetry={() => void loadStopsTimeline()}
+              scrollContainerRef={scrollContainerRef}
+              onNextStopOffscreenChange={handleNextStopOffscreenChange}
+            />
+          )}
+        </div>
+
+        {/* Shown ONLY when the next stop is scrolled off-screen */}
+        {nextStopOffscreen && phase !== "TRIP_ENDED" && (
+          <button
+            type="button"
+            onClick={() => jumpToNextStopRef.current()}
+            className="absolute bottom-3 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-pill border border-line bg-surface px-3.5 py-1.5 text-[12px] font-semibold text-ink shadow-float transition-colors hover:bg-subtle"
+          >
+            <ArrowUp className="h-3.5 w-3.5 text-brand" />
+            <span>Jump to next stop</span>
+          </button>
         )}
       </div>
 
-      {/* Notify button ONLY in LIVE or SIGNAL_LOST, hidden for TRIP_ENDED */}
+      {/* Pinned 48px Notify CTA with 16px padding so it never covers the last stop */}
       {phase !== "TRIP_ENDED" && (
-        <div className="shrink-0 border-t border-line bg-surface px-4 pt-3 pb-4">
+        <div className="shrink-0 border-t border-line bg-surface p-4">
           <button
             type="button"
             onClick={async () => {

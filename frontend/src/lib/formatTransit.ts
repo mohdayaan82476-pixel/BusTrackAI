@@ -143,55 +143,25 @@ export function formatStopName(raw: string | null | undefined): string {
   return formatGtfsText(raw);
 }
 
-/**
- * Strips "towards X" / "Twd X" from a GTFS stop name and returns direction separately
- * ONLY if it differs from the bus's route destination.
- */
-export function splitStopAndDirection(
-  rawStop: string | null | undefined,
-  routeDestination?: string | null
-): { name: string; direction: string | null } {
-  const formatted = formatGtfsText(rawStop);
-  if (!formatted) return { name: "", direction: null };
-
-  const match = formatted.match(/^(.+?)\s+(towards)\s+(.+)$/i);
-  if (!match) {
-    return { name: formatted, direction: null };
-  }
-
-  const baseName = match[1].trim();
-  const dirTarget = match[3].trim();
-  if (!routeDestination) {
-    return { name: baseName, direction: null };
-  }
-
-  const normDir = dirTarget.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const normRouteDest = formatGtfsText(routeDestination)
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, "");
-
-  if (
-    normDir &&
-    normRouteDest &&
-    (normRouteDest.includes(normDir) || normDir.includes(normRouteDest))
-  ) {
-    return { name: baseName, direction: null };
-  }
-
-  return { name: baseName, direction: `towards ${dirTarget}` };
+function stripTowardsClause(raw: string): string {
+  return raw
+    .replace(/\s*\(\s*(?:towards|twd\.?)\b[^)]*\)/gi, "")
+    .replace(/\s*(?:[-–,]|\s)\s*\b(?:towards|twd\.?)\b.*$/i, "")
+    .trim();
 }
 
 /**
  * Formats a bus route title cleanly: strips redundant "Hyderabad -> " prefixes,
- * expands GTFS abbreviations, and collapses identical origin/destination into "(Circular)".
+ * removes "towards ..." clauses, expands GTFS abbreviations, and collapses
+ * identical origin/destination into "(Circular)".
  */
 export function formatRouteTitle(
   routeName: string,
   origin?: string,
   destination?: string
 ): { title: string; originClean: string; destClean: string; isCircular: boolean } {
-  let cleanOrig = formatGtfsText(origin);
-  let cleanDest = formatGtfsText(destination);
+  let cleanOrig = formatGtfsText(stripTowardsClause(origin ?? ""));
+  let cleanDest = formatGtfsText(stripTowardsClause(destination ?? ""));
 
   let rawTitle = (routeName || "").trim();
   // Strip redundant leading "Hyderabad -> " when a corridor follows
@@ -200,26 +170,34 @@ export function formatRouteTitle(
   if (cleanOrig.toLowerCase() === "hyderabad" && rawTitle.includes("–")) {
     const parts = rawTitle.split(/\s*[–→]\s*/);
     if (parts.length >= 2) {
-      cleanOrig = formatGtfsText(parts[0]);
-      cleanDest = formatGtfsText(parts.slice(1).join(" – "));
+      cleanOrig = formatGtfsText(stripTowardsClause(parts[0]));
+      cleanDest = formatGtfsText(stripTowardsClause(parts.slice(1).join(" – ")));
     }
   } else if (cleanOrig.toLowerCase() === "hyderabad" && cleanDest) {
     cleanOrig = "";
   }
 
   if (!cleanOrig && !cleanDest) {
-    const parts = rawTitle.split(/\s*(?:→|->)\s*/);
-    if (parts.length >= 2) {
-      cleanOrig = formatGtfsText(parts[0]);
-      cleanDest = formatGtfsText(parts.slice(1).join(" → "));
+    const arrowParts = rawTitle.split(/\s*(?:→|->)\s*/);
+    if (arrowParts.length >= 2) {
+      cleanOrig = formatGtfsText(stripTowardsClause(arrowParts[0]));
+      cleanDest = formatGtfsText(
+        stripTowardsClause(arrowParts.slice(1).join(" → "))
+      );
     } else {
-      const formatted = formatGtfsText(rawTitle);
-      return {
-        title: formatted || "Hyderabad Corridor",
-        originClean: formatted,
-        destClean: formatted,
-        isCircular: false,
-      };
+      const towardsMatch = rawTitle.match(/^(.+?)\s+\b(?:towards|twd\.?)\b\s+(.+)$/i);
+      if (towardsMatch) {
+        cleanOrig = formatGtfsText(stripTowardsClause(towardsMatch[1]));
+        cleanDest = formatGtfsText(stripTowardsClause(towardsMatch[2]));
+      } else {
+        const formatted = formatGtfsText(stripTowardsClause(rawTitle));
+        return {
+          title: formatted || "Hyderabad Corridor",
+          originClean: formatted,
+          destClean: formatted,
+          isCircular: false,
+        };
+      }
     }
   }
 
@@ -236,7 +214,8 @@ export function formatRouteTitle(
     };
   }
 
-  const title = cleanOrig && cleanDest ? `${cleanOrig} → ${cleanDest}` : cleanDest || cleanOrig;
+  const title =
+    cleanOrig && cleanDest ? `${cleanOrig} → ${cleanDest}` : cleanDest || cleanOrig;
   return {
     title,
     originClean: cleanOrig,

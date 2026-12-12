@@ -54,27 +54,11 @@ class GtfsStopTime(Base):
     stop_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     arrival_time: Mapped[str | None] = mapped_column(String(16), nullable=True)
     departure_time: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    shape_dist_traveled: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     __table_args__ = (
         Index("ix_stop_times_trip_seq", "trip_id", "stop_sequence"),
         Index("ix_stop_times_stop_trip", "stop_id", "trip_id", "stop_sequence"),
     )
-
-
-class GtfsShapePoint(Base):
-    """Static GTFS route geometry points from tgsrtc.zip (shapes.txt)."""
-
-    __tablename__ = "gtfs_shapes"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    shape_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
-    seq: Mapped[int] = mapped_column(Integer, nullable=False)
-    lat: Mapped[float] = mapped_column(Float, nullable=False)
-    lon: Mapped[float] = mapped_column(Float, nullable=False)
-    cum_dist_km: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-
-    __table_args__ = (Index("ix_gtfs_shapes_id_seq", "shape_id", "seq"),)
 
 
 class VehicleLog(Base):

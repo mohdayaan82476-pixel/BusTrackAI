@@ -68,6 +68,9 @@ export function playArrivalChime(): void {
  * Trigger real browser notification, Web Audio chime, and mobile vibration.
  */
 export function triggerBusArrivalAlert(bus: BusTelemetry): void {
+  if (typeof bus.etaMinutes !== "number" || !Number.isFinite(bus.etaMinutes)) {
+    return;
+  }
   const etaMins = Math.max(1, Math.round(bus.etaMinutes));
   const etaUnit = etaMins === 1 ? "min" : "mins";
 

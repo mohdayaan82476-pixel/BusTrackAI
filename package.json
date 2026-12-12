@@ -1,0 +1,14 @@
+{
+  "name": "smartbus-ai",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=smartbus-ai-frontend",
+    "build": "npm run build --workspace=smartbus-ai-frontend",
+    "start": "npm run start --workspace=smartbus-ai-frontend",
+    "lint": "npm run lint --workspace=smartbus-ai-frontend"
+  }
+}

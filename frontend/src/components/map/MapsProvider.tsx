@@ -21,12 +21,14 @@ interface MapsConfigContextValue {
   apiKey: string;
   mapId: string;
   hasUsableKey: boolean;
+  configLoaded: boolean;
 }
 
 const MapsConfigContext = createContext<MapsConfigContextValue>({
   apiKey: BUILD_TIME_KEY,
   mapId: BUILD_TIME_MAP_ID,
   hasUsableKey: isUsableGoogleMapsKey(BUILD_TIME_KEY),
+  configLoaded: isUsableGoogleMapsKey(BUILD_TIME_KEY),
 });
 
 export function useMapsConfig(): MapsConfigContextValue {
@@ -47,20 +49,29 @@ export function MapsProvider({
 
   const [apiKey, setApiKey] = useState(seedKey);
   const [mapId, setMapId] = useState(seedMapId);
+  const [configLoaded, setConfigLoaded] = useState(() =>
+    isUsableGoogleMapsKey(seedKey)
+  );
 
   // Sync if server-rendered prop updates
   useEffect(() => {
     if (seedKey && seedKey !== apiKey) {
       setApiKey(seedKey);
+      if (isUsableGoogleMapsKey(seedKey)) {
+        setConfigLoaded(true);
+      }
     }
     if (seedMapId && seedMapId !== mapId) {
       setMapId(seedMapId);
     }
   }, [seedKey, seedMapId, apiKey, mapId]);
 
-  // Fallback runtime fetch from /api/config/maps if server secret wasn't inlined
+  // Runtime fetch from /api/config/maps if server secret wasn't inlined
   useEffect(() => {
-    if (isUsableGoogleMapsKey(apiKey)) return;
+    if (isUsableGoogleMapsKey(apiKey)) {
+      setConfigLoaded(true);
+      return;
+    }
     let active = true;
     void fetch("/api/config/maps", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
@@ -75,6 +86,9 @@ export function MapsProvider({
       })
       .catch(() => {
         // Fallback grid remains active if no secret is set
+      })
+      .finally(() => {
+        if (active) setConfigLoaded(true);
       });
     return () => {
       active = false;
@@ -84,8 +98,8 @@ export function MapsProvider({
   const hasUsableKey = isUsableGoogleMapsKey(apiKey);
 
   const ctxValue = useMemo(
-    () => ({ apiKey, mapId, hasUsableKey }),
-    [apiKey, mapId, hasUsableKey]
+    () => ({ apiKey, mapId, hasUsableKey, configLoaded }),
+    [apiKey, mapId, hasUsableKey, configLoaded]
   );
 
   return (

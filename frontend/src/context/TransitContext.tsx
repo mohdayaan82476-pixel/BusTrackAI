@@ -94,6 +94,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   compactMarkers: false,
 };
 
+function compareNullableEta(a: number | null, b: number | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return a - b;
+}
+
 function sanitizeIncomingFleet(list: BusTelemetry[]): BusTelemetry[] {
   const fresh = list.filter(
     (b) => typeof b.gpsAgeSeconds !== "number" || b.gpsAgeSeconds <= 300
@@ -113,7 +120,7 @@ function sanitizeIncomingFleet(list: BusTelemetry[]): BusTelemetry[] {
       typeof bus.gpsAgeSeconds === "number" ? bus.gpsAgeSeconds : 9999;
     if (
       currAge < prevAge ||
-      (currAge === prevAge && bus.etaMinutes < prev.etaMinutes)
+      (currAge === prevAge && compareNullableEta(bus.etaMinutes, prev.etaMinutes) < 0)
     ) {
       byVehicle.set(key, bus);
     }
@@ -259,14 +266,18 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
           .sort((a, b) => {
             const ba = nextMap.get(a)!;
             const bb = nextMap.get(b)!;
-            return ba.etaMinutes - bb.etaMinutes || ba.distanceKm - bb.distanceKm;
+            return (
+              compareNullableEta(ba.etaMinutes, bb.etaMinutes) ||
+              ba.distanceKm - bb.distanceKm
+            );
           });
         resultOrder = [...kept, ...newcomers];
       } else {
         resultOrder = Array.from(nextMap.values())
           .sort(
             (a, b) =>
-              a.etaMinutes - b.etaMinutes || a.distanceKm - b.distanceKm
+              compareNullableEta(a.etaMinutes, b.etaMinutes) ||
+              a.distanceKm - b.distanceKm
           )
           .map((b) => b.id);
       }
@@ -281,7 +292,9 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
 
   const resortBusList = useCallback(() => {
     const sorted = Array.from(busesMapRef.current.values()).sort(
-      (a, b) => a.etaMinutes - b.etaMinutes || a.distanceKm - b.distanceKm
+      (a, b) =>
+        compareNullableEta(a.etaMinutes, b.etaMinutes) ||
+        a.distanceKm - b.distanceKm
     );
     orderedIdsRef.current = sorted.map((b) => b.id);
     setBuses(sorted);
@@ -336,8 +349,8 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
         }
         if (pushpakRes.fromBackend) {
           setPushpakBuses(
-            sanitizeIncomingFleet(pushpakRes.buses).sort(
-              (a, b) => a.etaMinutes - b.etaMinutes
+            sanitizeIncomingFleet(pushpakRes.buses).sort((a, b) =>
+              compareNullableEta(a.etaMinutes, b.etaMinutes)
             )
           );
         }
@@ -361,8 +374,8 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       const res = await fetchNearbyBuses(17.4375, 78.4483, 8, "pushpak");
       if (active && res.fromBackend) {
         setPushpakBuses(
-          sanitizeIncomingFleet(res.buses).sort(
-            (a, b) => a.etaMinutes - b.etaMinutes
+          sanitizeIncomingFleet(res.buses).sort((a, b) =>
+            compareNullableEta(a.etaMinutes, b.etaMinutes)
           )
         );
       }
@@ -529,7 +542,11 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
         notifiedBusIds.includes(bus.routeNumber);
       if (!watched) continue;
 
-      if (bus.etaMinutes <= 5 && !firedAlertIdsRef.current.has(bus.id)) {
+      if (
+        typeof bus.etaMinutes === "number" &&
+        bus.etaMinutes <= 5 &&
+        !firedAlertIdsRef.current.has(bus.id)
+      ) {
         firedAlertIdsRef.current.add(bus.id);
         triggerBusArrivalAlert(bus);
         setActiveArrivalBanner({

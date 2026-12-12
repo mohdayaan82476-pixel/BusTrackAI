@@ -485,7 +485,8 @@ export default function HomePage() {
                       {title}
                     </p>
                     <p className="truncate text-[12px] text-muted tabular-nums">
-                      Next: {formatStopName(bus.nextStop)} · {bus.etaMinutes} min
+                      Next: {formatStopName(bus.nextStop)} ·{" "}
+                      {bus.etaMinutes === null ? "—" : `${bus.etaMinutes} min`}
                     </p>
                   </div>
                 </button>
@@ -701,7 +702,10 @@ export default function HomePage() {
                       ) : filteredBuses.length === 0 && !offlineSearchState ? (
                         <div className="rounded-card border border-line bg-canvas p-5 text-center">
                           <p className="text-[14px] font-semibold text-ink">
-                            No buses nearby. Try a wider area
+                            No live buses right now
+                          </p>
+                          <p className="mt-1 text-[12px] text-muted">
+                            Try widening your search radius or checking scheduled departures.
                           </p>
                           <div className="mt-3 flex flex-col gap-2">
                             <button
