@@ -6,7 +6,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 from sqlalchemy.orm import Session
 
-from app.models import GtfsRoute, GtfsStop, GtfsStopTime, GtfsTrip
+from app.models import GtfsRoute, GtfsShapePoint, GtfsStop, GtfsStopTime, GtfsTrip
 from app.schemas import (
     BusStopsTimelineOut,
     BusStopTimelineItem,
@@ -19,7 +19,14 @@ from app.schemas import (
     TripPlanBusOut,
     TripPlanOut,
 )
-from app.services.eta_engine import FALLBACK_SPEED_KMH, compute_eta_minutes, haversine_km
+from app.services.eta_engine import (
+    FALLBACK_SPEED_KMH,
+    ShapeVertex,
+    StopEtaInput,
+    compute_eta_minutes,
+    eta_timeline_tracker,
+    haversine_km,
+)
 from app.services.gtfs_graph_planner import gtfs_graph_planner
 from app.services.live_poller import (
     HYD_MAX_LAT,
@@ -38,6 +45,7 @@ class _RawStopPoint:
     lon: float
     sequence: int
     scheduled_time: str | None = None
+    shape_dist_km: float | None = None
 
 
 @dataclass
@@ -839,6 +847,7 @@ def _fetch_trip_stops(trip_id: str, db: Session) -> list[_RawStopPoint]:
             GtfsStop.lon,
             GtfsStopTime.stop_sequence,
             GtfsStopTime.arrival_time,
+            GtfsStopTime.shape_dist_traveled,
         )
         .join(GtfsStopTime, GtfsStop.stop_id == GtfsStopTime.stop_id)
         .filter(GtfsStopTime.trip_id == trip_id)
@@ -853,9 +862,26 @@ def _fetch_trip_stops(trip_id: str, db: Session) -> list[_RawStopPoint]:
             lon=float(r[3]),
             sequence=int(r[4]),
             scheduled_time=r[5],
+            shape_dist_km=float(r[6]) if r[6] is not None else None,
         )
         for r in rows
     ]
+
+
+def _fetch_trip_shape(trip_id: str | None, db: Session) -> list[ShapeVertex]:
+    if not trip_id:
+        return []
+    trip_row = db.query(GtfsTrip.shape_id).filter(GtfsTrip.trip_id == trip_id).first()
+    shape_id = trip_row[0] if trip_row and trip_row[0] else None
+    if not shape_id:
+        return []
+    pts = (
+        db.query(GtfsShapePoint.lat, GtfsShapePoint.lon, GtfsShapePoint.cum_dist_km)
+        .filter(GtfsShapePoint.shape_id == shape_id)
+        .order_by(GtfsShapePoint.seq.asc())
+        .all()
+    )
+    return [ShapeVertex(lat=float(r[0]), lon=float(r[1]), cum_dist_km=float(r[2])) for r in pts]
 
 
 def _resolve_stops_for_bus(
@@ -1002,105 +1028,70 @@ def get_bus_stops_timeline(
     db: Session,
     realtime_stop_times: dict[str, int] | None = None,
 ) -> BusStopsTimelineOut:
-    """Compute passed / current / upcoming timeline stops with TripUpdate + IST clock ETAs."""
+    """Compute live per-stop ETAs (vendor TripUpdate primary + shape/delay-decay engine)."""
     raw_stops, resolved_trip_id, source = _resolve_stops_for_bus(bus, db)
+    shape_vertices = _fetch_trip_shape(resolved_trip_id, db)
     tu_map = realtime_stop_times or {}
 
-    pred = ml_predictor.predict_delay(
-        route_id=bus.routeNumber,
-        lat=bus.lat,
-        lon=bus.lng,
-        speed_kmh=bus.speedKmh,
-        timestamp=bus.updatedAt,
-    )
-    ml_delay_mins = float(pred["predicted_delay_mins"])
-
-    distances = [haversine_km(bus.lat, bus.lng, s.lat, s.lon) for s in raw_stops]
-    closest_idx = min(range(len(raw_stops)), key=lambda i: distances[i])
-
-    # Check if the bus has progressed past closest_idx toward closest_idx + 1
-    current_idx = closest_idx
-    progress_ratio = float(closest_idx)
-
-    if bus.motionState == "arrived":
-        current_idx = len(raw_stops) - 1
-        progress_ratio = float(current_idx)
-    elif distances[closest_idx] <= 0.12:
-        current_idx = closest_idx
-        progress_ratio = float(closest_idx)
-    elif closest_idx + 1 < len(raw_stops):
-        cur_s = raw_stops[closest_idx]
-        nxt_s = raw_stops[closest_idx + 1]
-        seg_dlat = nxt_s.lat - cur_s.lat
-        seg_dlon = nxt_s.lon - cur_s.lon
-        seg_len2 = seg_dlat * seg_dlat + seg_dlon * seg_dlon
-        bus_dlat = bus.lat - cur_s.lat
-        bus_dlon = bus.lng - cur_s.lon
-        dot = bus_dlat * seg_dlat + bus_dlon * seg_dlon
-        if dot > 0 and seg_len2 > 1e-10:
-            frac = max(0.05, min(0.95, dot / seg_len2))
-            current_idx = closest_idx + 1
-            progress_ratio = round(closest_idx + frac, 2)
-    elif closest_idx > 0:
-        progress_ratio = round(max(0.0, closest_idx - 0.3), 2)
-
-    is_bus_stopped = (
-        bus.speedKmh <= 0.5
-        or bus.motionState == "stopped"
-        or bus.motionState == "arrived"
-    )
-    effective_speed = bus.speedKmh if bus.speedKmh >= 5.0 else FALLBACK_SPEED_KMH
-    now_epoch = datetime.now(timezone.utc).timestamp()
     ist_tz = timezone(timedelta(hours=5, minutes=30))
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    now_ist_dt = datetime.fromtimestamp(now_epoch, tz=ist_tz)
+    now_ist_sec = float(
+        now_ist_dt.hour * 3600 + now_ist_dt.minute * 60 + now_ist_dt.second
+    )
 
+    smoothed_speed = eta_timeline_tracker.get_smoothed_speed(bus.id)
+    if smoothed_speed <= 0 and bus.speedKmh > 3.0:
+        smoothed_speed = eta_timeline_tracker.record_speed(bus.id, bus.speedKmh)
+
+    stop_inputs = [
+        StopEtaInput(
+            stop_id=s.stop_id,
+            name=s.name,
+            lat=s.lat,
+            lon=s.lon,
+            sequence=s.sequence,
+            scheduled_sec=_parse_gtfs_time_seconds(s.scheduled_time),
+            shape_dist_km=s.shape_dist_km,
+        )
+        for s in raw_stops
+    ]
+
+    vendor_delay_sec = (
+        float(bus.actualDelayMins * 60) if bus.actualDelayMins is not None else None
+    )
+
+    computed, bus_shape_dist_km, current_idx, progress_ratio = (
+        eta_timeline_tracker.compute_stops_eta(
+            bus_id=bus.id,
+            trip_key=resolved_trip_id or bus.routeId or bus.routeNumber,
+            bus_lat=bus.lat,
+            bus_lon=bus.lng,
+            stops=stop_inputs,
+            shape=shape_vertices,
+            now_epoch=now_epoch,
+            now_ist_sec=now_ist_sec,
+            smoothed_speed_kmh=smoothed_speed,
+            vendor_tu_epoch_by_stop=tu_map,
+            vendor_delay_sec=vendor_delay_sec,
+            bus_arrived=(bus.motionState == "arrived"),
+        )
+    )
+
+    is_bus_stopped = bus.motionState == "stopped"
     items: list[BusStopTimelineItem] = []
-    cum_dist_km = 0.0
     used_realtime_tu = False
 
-    for idx, stop in enumerate(raw_stops):
+    for stop, comp in zip(raw_stops, computed):
         sched_sec = _parse_gtfs_time_seconds(stop.scheduled_time)
         sched_display = _format_ist_12h(sched_sec) if sched_sec is not None else None
-        pred_clock: str | None = None
-        is_rt_pred = False
-
-        if idx < current_idx:
-            status: StopTimelineStatus = "passed"
-            dist_out = 0.0
-            eta_out = 0
-        else:
-            if idx == current_idx:
-                status = "current"
-                cum_dist_km = distances[idx]
-            else:
-                status = "upcoming"
-                prev_s = raw_stops[idx - 1]
-                cum_dist_km += haversine_km(prev_s.lat, prev_s.lon, stop.lat, stop.lon)
-
-            dist_out = round(cum_dist_km, 2)
-            tu_pred_ts = tu_map.get(stop.stop_id)
-            if tu_pred_ts is not None and tu_pred_ts > now_epoch:
-                used_realtime_tu = True
-                is_rt_pred = True
-                eta_out = max(0, int(round((tu_pred_ts - now_epoch) / 60.0)))
-                pred_ist = datetime.fromtimestamp(float(tu_pred_ts), tz=ist_tz)
-                pred_clock = _format_ist_12h(
-                    pred_ist.hour * 3600 + pred_ist.minute * 60 + pred_ist.second
-                )
-            elif is_bus_stopped:
-                eta_out = 0
-                pred_clock = "Paused / Traffic"
-            else:
-                base_mins = (cum_dist_km / max(10.0, effective_speed)) * 60.0
-                ml_portion = ml_delay_mins * min(1.0, max(0.15, cum_dist_km / 6.0))
-                if status == "current" and dist_out <= 0.08:
-                    eta_out = 0
-                else:
-                    eta_out = max(1, round(base_mins + ml_portion))
-                pred_ts = now_epoch + eta_out * 60.0
-                pred_ist = datetime.fromtimestamp(pred_ts, tz=ist_tz)
-                pred_clock = _format_ist_12h(
-                    pred_ist.hour * 3600 + pred_ist.minute * 60 + pred_ist.second
-                )
+        pred_clock: str | None = (
+            _format_ist_12h(comp.predicted_arrival_sec)
+            if comp.predicted_arrival_sec is not None
+            else None
+        )
+        if comp.is_realtime_prediction:
+            used_realtime_tu = True
 
         items.append(
             BusStopTimelineItem(
@@ -1109,12 +1100,15 @@ def get_bus_stops_timeline(
                 lat=round(stop.lat, 6),
                 lng=round(stop.lon, 6),
                 sequence=stop.sequence,
-                status=status,
-                distanceKm=dist_out,
-                etaMinutes=eta_out,
+                status=comp.status,  # type: ignore[arg-type]
+                distanceKm=comp.remaining_km,
+                etaMinutes=comp.eta_minutes,
                 scheduledTime=sched_display,
                 predictedArrivalTime=pred_clock,
-                isRealtimePrediction=is_rt_pred,
+                isRealtimePrediction=comp.is_realtime_prediction,
+                delayMinutes=comp.delay_minutes,
+                isEstimated=comp.is_estimated,
+                shapeDistKm=comp.stop_shape_dist_km,
             )
         )
 
@@ -1138,7 +1132,7 @@ def get_bus_stops_timeline(
         else (
             "Signal lost"
             if timeline_status == "signal_lost"
-            else ("Paused / Traffic" if is_bus_stopped else None)
+            else ("Stopped" if is_bus_stopped else None)
         )
     )
 
@@ -1152,9 +1146,11 @@ def get_bus_stops_timeline(
         statusMessage=status_msg,
         gpsAgeSeconds=bus.gpsAgeSeconds,
         isBusStopped=is_bus_stopped,
+        smoothedSpeedKmh=smoothed_speed,
+        busShapeDistKm=bus_shape_dist_km,
         currentStopIndex=current_idx,
         progressRatio=progress_ratio,
-        mlPredictedDelayMins=ml_delay_mins,
+        mlPredictedDelayMins=0.0,
         stops=items,
     )
 

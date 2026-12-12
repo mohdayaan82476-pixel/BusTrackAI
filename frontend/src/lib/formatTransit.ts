@@ -144,6 +144,44 @@ export function formatStopName(raw: string | null | undefined): string {
 }
 
 /**
+ * Strips "towards X" / "Twd X" from a GTFS stop name and returns direction separately
+ * ONLY if it differs from the bus's route destination.
+ */
+export function splitStopAndDirection(
+  rawStop: string | null | undefined,
+  routeDestination?: string | null
+): { name: string; direction: string | null } {
+  const formatted = formatGtfsText(rawStop);
+  if (!formatted) return { name: "", direction: null };
+
+  const match = formatted.match(/^(.+?)\s+(towards)\s+(.+)$/i);
+  if (!match) {
+    return { name: formatted, direction: null };
+  }
+
+  const baseName = match[1].trim();
+  const dirTarget = match[3].trim();
+  if (!routeDestination) {
+    return { name: baseName, direction: null };
+  }
+
+  const normDir = dirTarget.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const normRouteDest = formatGtfsText(routeDestination)
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+
+  if (
+    normDir &&
+    normRouteDest &&
+    (normRouteDest.includes(normDir) || normDir.includes(normRouteDest))
+  ) {
+    return { name: baseName, direction: null };
+  }
+
+  return { name: baseName, direction: `towards ${dirTarget}` };
+}
+
+/**
  * Formats a bus route title cleanly: strips redundant "Hyderabad -> " prefixes,
  * expands GTFS abbreviations, and collapses identical origin/destination into "(Circular)".
  */

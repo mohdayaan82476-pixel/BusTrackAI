@@ -19,6 +19,7 @@ from app.services.eta_engine import (
     classify_delay,
     classify_motion_state,
     compute_eta_minutes,
+    eta_timeline_tracker,
     haversine_km,
 )
 from app.services.hyderabad_simulator import HyderabadSimulator
@@ -303,14 +304,12 @@ class LiveBusPoller:
         if dist_m < 8.0:
             streak = self._zero_speed_streaks.get(bus_id, 0) + 1
             self._zero_speed_streaks[bus_id] = streak
-            if streak >= 2:
+            if streak >= 3:
                 res = (0.0, "stopped")
                 self._last_motion[bus_id] = res
                 return res
-            prev_speed, prev_state = self._last_motion.get(bus_id, (0.0, "stopped"))
-            res = (0.0, prev_state if prev_state != "stopped" else "stopped")
-            self._last_motion[bus_id] = res
-            return res
+            _prev_speed, prev_state = self._last_motion.get(bus_id, (0.0, "moving"))
+            return (0.0, prev_state if prev_state != "stopped" else "moving")
 
         self._zero_speed_streaks[bus_id] = 0
 
@@ -574,6 +573,9 @@ class LiveBusPoller:
                     now_epoch=now_epoch,
                     now_mono=now_mono,
                 )
+                smoothed_speed = eta_timeline_tracker.record_speed(
+                    bus_id, speed_kmh if speed_kmh > 3.0 else feed_speed_kmh
+                )
 
                 # Check 4: Anti-ghost / parked-at-depot rolling 6-min position check
                 if self._update_rolling_history_is_parked_ghost(
@@ -606,10 +608,8 @@ class LiveBusPoller:
                 next_tu_ts = future_tu_map.get(stop_id) if stop_id else None
                 if next_tu_ts is not None and next_tu_ts > now_epoch:
                     eta_mins = max(1, int(round((next_tu_ts - now_epoch) / 60.0)))
-                elif speed_kmh <= 0.5:
-                    eta_mins = compute_eta_minutes(dist_km, 14.0)
                 else:
-                    eta_mins = compute_eta_minutes(dist_km, speed_kmh)
+                    eta_mins = compute_eta_minutes(dist_km, smoothed_speed)
 
                 actual_delay: int | None = (
                     min(35, trip_delays[trip_id]) if trip_id in trip_delays else None

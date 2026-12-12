@@ -220,10 +220,13 @@ class BusStopTimelineItem(BaseModel):
     sequence: int
     status: StopTimelineStatus
     distanceKm: float
-    etaMinutes: int
+    etaMinutes: int | None = None
     scheduledTime: str | None = None
     predictedArrivalTime: str | None = None
     isRealtimePrediction: bool = False
+    delayMinutes: int | None = None
+    isEstimated: bool = False
+    shapeDistKm: float | None = None
 
 
 class BusStopsTimelineOut(BaseModel):
@@ -236,6 +239,8 @@ class BusStopsTimelineOut(BaseModel):
     statusMessage: str | None = None
     gpsAgeSeconds: int | None = None
     isBusStopped: bool = False
+    smoothedSpeedKmh: float | None = None
+    busShapeDistKm: float | None = None
     currentStopIndex: int
     progressRatio: float
     mlPredictedDelayMins: float
