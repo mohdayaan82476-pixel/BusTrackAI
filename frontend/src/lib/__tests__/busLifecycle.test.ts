@@ -26,6 +26,7 @@ function makeBus(overrides: Partial<BusTelemetry> = {}): BusTelemetry {
     distanceKm: 1.2,
     etaMinutes: 5,
     delayMinutes: 0,
+    actualDelayMins: 0,
     statusLabel: "On time",
     severity: "on_time",
     nextStop: "Ameerpet",
@@ -45,6 +46,11 @@ function makeBus(overrides: Partial<BusTelemetry> = {}): BusTelemetry {
     gpsUpdatedAt: Math.floor(Date.parse("2026-12-12T17:14:50+05:30") / 1000),
     serverTimestampMs: Date.parse("2026-12-12T17:15:00+05:30"),
     scheduledEndIST: "5:30 PM",
+    serviceStatus: "live",
+    tripMatchMethod: "exact_trip_id",
+    isOutOfService: false,
+    isParked: false,
+    fleetMedianPingIntervalSec: 150,
     ...overrides,
   };
 }
@@ -65,40 +71,59 @@ test("empty poll once or API error stays LIVE with reconnecting=true", () => {
   assert.equal(state.reconnecting, true);
 });
 
-test("missing 3 consecutive polls transitions LIVE -> SIGNAL_LOST, then fresh ping -> LIVE", () => {
+test("3-minute-old ping stays LIVE; transitions to SIGNAL_LOST only past max(300s, 2.5*median)", () => {
   clearCachedPingHistory();
-  const nowMs = Date.parse("2026-12-12T17:15:00+05:30");
-  let state = createInitialLifecycleState(makeBus(), nowMs, []);
+  const pingTimeMs = Date.parse("2026-12-12T17:15:00+05:30");
+  const pingSec = Math.floor(pingTimeMs / 1000);
 
-  state = reduceBusLifecycle(state, { kind: "missing", nowMs: nowMs + 5000 });
-  assert.equal(state.phase, "LIVE");
-  state = reduceBusLifecycle(state, { kind: "missing", nowMs: nowMs + 10000 });
-  assert.equal(state.phase, "LIVE");
-  state = reduceBusLifecycle(state, { kind: "missing", nowMs: nowMs + 15000 });
-  assert.equal(state.phase, "SIGNAL_LOST");
-  assert.ok(state.bus !== null);
-
-  const returnNow = nowMs + 25000;
-  const freshBus = makeBus({
-    gpsUpdatedAt: Math.floor((returnNow - 5000) / 1000),
-    serverTimestampMs: returnNow,
-    updatedAt: new Date(returnNow).toISOString(),
+  // Only 1 ping available -> uses fleet median (150s) -> threshold = max(300, 375) = 375s
+  const bus = makeBus({
+    gpsUpdatedAt: pingSec,
+    fleetMedianPingIntervalSec: 150,
+    pingTimestampsSec: [pingSec],
   });
+
+  // 3 minutes (180s) old must stay LIVE
+  let state = createInitialLifecycleState(bus, pingTimeMs + 180_000, []);
+  assert.equal(state.liveThresholdSec, 375);
+  assert.equal(state.phase, "LIVE");
+
+  // Even at 5.5 minutes (330s < 375s) stays LIVE
   state = reduceBusLifecycle(state, {
     kind: "telemetry",
-    bus: freshBus,
-    nowMs: returnNow,
+    bus,
+    nowMs: pingTimeMs + 330_000,
+  });
+  assert.equal(state.phase, "LIVE");
+
+  // At 380s (>= 375s) transitions to SIGNAL_LOST
+  state = reduceBusLifecycle(state, {
+    kind: "telemetry",
+    bus,
+    nowMs: pingTimeMs + 380_000,
+  });
+  assert.equal(state.phase, "SIGNAL_LOST");
+
+  // Fresh ping arrives while SIGNAL_LOST -> jumps right back to LIVE
+  const freshPingMs = pingTimeMs + 390_000;
+  state = reduceBusLifecycle(state, {
+    kind: "telemetry",
+    bus: makeBus({
+      gpsUpdatedAt: Math.floor(freshPingMs / 1000),
+      fleetMedianPingIntervalSec: 150,
+    }),
+    nowMs: freshPingMs + 5_000,
   });
   assert.equal(state.phase, "LIVE");
   assert.equal(state.reconnecting, false);
 });
 
-test("adaptive threshold uses max(60s, 2.5 * median of last 5 ping intervals)", () => {
+test("adaptive threshold enforces 300s minimum floor even for fast-pinging buses and uses 2.5x median for slower buses", () => {
   clearCachedPingHistory();
   const t0 = Date.parse("2026-12-12T17:00:00+05:30");
-  // Intervals: 40s, 50s, 45s, 50s, 40s -> sorted: 40, 40, 45, 50, 50 -> median = 45s
-  // Adaptive LIVE threshold = max(60, 2.5 * 45) = 112.5s
-  const pings = [
+
+  // Fast bus: 45s median -> max(300, 112.5) = 300s (never signal_lost under 5 min)
+  const fastPings = [
     t0,
     t0 + 40_000,
     t0 + 90_000,
@@ -106,72 +131,48 @@ test("adaptive threshold uses max(60s, 2.5 * median of last 5 ping intervals)", 
     t0 + 185_000,
     t0 + 225_000,
   ];
-  assert.equal(computeMedianPingIntervalSec(pings), 45);
-  assert.equal(computeLiveThresholdSec(pings), 112.5);
+  assert.equal(computeMedianPingIntervalSec(fastPings), 45);
+  assert.equal(computeLiveThresholdSec(fastPings, 150), 300);
 
-  let state = createInitialLifecycleState(
-    makeBus({ gpsUpdatedAt: Math.floor(pings[0] / 1000) }),
-    pings[0] + 2000,
-    []
-  );
-  for (let i = 1; i < pings.length; i++) {
-    state = reduceBusLifecycle(state, {
-      kind: "telemetry",
-      bus: makeBus({ gpsUpdatedAt: Math.floor(pings[i] / 1000) }),
-      nowMs: pings[i] + 2000,
-    });
-  }
-  assert.equal(state.medianPingIntervalSec, 45);
-  assert.equal(state.liveThresholdSec, 112.5);
+  // Slow bus: 180s median -> max(300, 450) = 450s
+  const slowPings = [t0, t0 + 180_000, t0 + 360_000, t0 + 540_000];
+  assert.equal(computeMedianPingIntervalSec(slowPings), 180);
+  assert.equal(computeLiveThresholdSec(slowPings, 150), 450);
 
-  // At 95s after last ping (< 112.5s), bus must remain LIVE (not flipped at fixed 60s!)
-  state = reduceBusLifecycle(state, {
-    kind: "telemetry",
-    bus: makeBus({ gpsUpdatedAt: Math.floor(pings[5] / 1000) }),
-    nowMs: pings[5] + 95_000,
-  });
-  assert.equal(state.phase, "LIVE");
-
-  // At 120s after last ping (>= 112.5s, < 600s), bus transitions to SIGNAL_LOST
-  state = reduceBusLifecycle(state, {
-    kind: "telemetry",
-    bus: makeBus({ gpsUpdatedAt: Math.floor(pings[5] / 1000) }),
-    nowMs: pings[5] + 120_000,
-  });
-  assert.equal(state.phase, "SIGNAL_LOST");
-
-  // Fresh ping arrives while SIGNAL_LOST -> jumps right back to LIVE
-  const freshPing = pings[5] + 130_000;
-  state = reduceBusLifecycle(state, {
-    kind: "telemetry",
-    bus: makeBus({ gpsUpdatedAt: Math.floor(freshPing / 1000) }),
-    nowMs: freshPing + 3000,
-  });
-  assert.equal(state.phase, "LIVE");
+  // Bus with < 3 pings falls back to fleet median (160s -> 400s)
+  assert.equal(computeMedianPingIntervalSec([t0, t0 + 60_000]), null);
+  assert.equal(computeLiveThresholdSec([t0, t0 + 60_000], 160), 400);
 });
 
-test("explicit trip completion and 10-min terminal expiry end trip", () => {
+test("out-of-service and parked states resolve to NOT_IN_SERVICE and PARKED phases", () => {
   clearCachedPingHistory();
-  const nowMs = Date.parse("2026-12-12T17:32:00+05:30");
-  let state = createInitialLifecycleState(makeBus(), nowMs, []);
+  const nowMs = Date.parse("2026-12-12T23:24:00+05:30");
 
-  const endedBus = makeBus({
-    lat: 17.49,
-    lng: 78.51,
+  const stale3k = makeBus({
+    routeNumber: "3K",
+    serviceStatus: "not_in_service",
+    isOutOfService: true,
+    isParked: true,
+    gpsUpdatedAt: Math.floor((nowMs - 180_000) / 1000),
+    scheduledEndIST: null,
+    actualDelayMins: null,
+    etaMinutes: null,
+    nextStop: "",
+  });
+  const staleState = createInitialLifecycleState(stale3k, nowMs, []);
+  assert.equal(staleState.phase, "NOT_IN_SERVICE");
+
+  const parkedBus = makeBus({
     speedKmh: 0,
-    motionState: "arrived",
-    tripCompleted: true,
-    lifecycleState: "trip_ended",
-    gpsUpdatedAt: Math.floor((nowMs + 5000) / 1000),
-    serverTimestampMs: nowMs + 5000,
+    serviceStatus: "parked",
+    isParked: true,
+    isOutOfService: false,
+    gpsUpdatedAt: Math.floor((nowMs - 60_000) / 1000),
+    etaMinutes: null,
+    nextStop: "",
   });
-
-  state = reduceBusLifecycle(state, {
-    kind: "telemetry",
-    bus: endedBus,
-    nowMs: nowMs + 5000,
-  });
-  assert.equal(state.phase, "TRIP_ENDED");
+  const parkedState = createInitialLifecycleState(parkedBus, nowMs, []);
+  assert.equal(parkedState.phase, "PARKED");
 });
 
 test("UTC vs IST timestamp parsing produces equal epoch and ignores older out-of-order pings", () => {

@@ -39,6 +39,15 @@ import {
   getRecentlySeenBus,
   LiveFeedSnapshot,
 } from "@/lib/server/gtfsRealtime";
+import {
+  findNextStopIndexOnShape,
+  formatIstSecondsTo12h as formatGtfsIst12h,
+  matchStaticTrip,
+  MIN_LIVE_THRESHOLD_SEC,
+  MOVING_MIN_SPEED_KMH,
+  NOT_IN_SERVICE_NOTE,
+  PARKED_NOTE,
+} from "@/lib/transitPlausibility";
 
 // Global stores for crowd reports & road geometry cache
 const REPORTS_GLOBAL_KEY = "__SMARTBUS_REPORTS_V1__";
@@ -88,50 +97,106 @@ function compareNullableEta(a: number | null, b: number | null): number {
   return a - b;
 }
 
+export interface NearbyFilterCounts {
+  rawFeed: number;
+  afterHyderabad: number;
+  scheduledInService: number;
+  movingGpsOnly: number;
+  parked: number;
+  unverified: number;
+  outOfService: number;
+  afterRadius: number;
+  afterServiceType: number;
+  finalResponse: number;
+}
+
 export async function queryNearbyBuses(params: {
   lat: number;
   lon: number;
   radiusKm: number;
   limit: number;
   serviceType?: ServiceType;
+  includeOutOfService?: boolean;
+  includeUnverified?: boolean;
 }): Promise<
-  | { ok: true; buses: BusTelemetry[]; stale: boolean }
-  | { ok: false; error: string }
+  | { ok: true; buses: BusTelemetry[]; stale: boolean; counts: NearbyFilterCounts }
+  | { ok: false; error: string; egressBlocked: boolean }
 > {
-  // Wait briefly on cold boot for static GTFS so route names/stops are enriched on initial render
-  await waitForGtfsStatic(6000);
   const res = await getLiveTransitSnapshot();
   if (!res.ok) {
-    return { ok: false, error: res.error };
+    return { ok: false, error: res.error, egressBlocked: res.egressBlocked };
   }
 
-  const { lat, lon, radiusKm, limit, serviceType } = params;
+  const {
+    lat,
+    lon,
+    radiusKm,
+    limit,
+    serviceType,
+    includeOutOfService = false,
+    includeUnverified = false,
+  } = params;
   const nowUnix = Math.floor(Date.now() / 1000);
   const snapshot = res.snapshot;
-  const matched: BusTelemetry[] = [];
+  const withinRadius: { bus: BusTelemetry; distToUserKm: number }[] = [];
 
-  for (const bus of snapshot.buses) {
-    if (serviceType && bus.serviceType !== serviceType) {
+  const sourcePool = includeUnverified
+    ? [...snapshot.buses, ...snapshot.unverifiedBuses]
+    : snapshot.buses;
+
+  for (const bus of sourcePool) {
+    const cat = bus.verificationCategory;
+    if (
+      !includeOutOfService &&
+      (cat === "out_of_service" || bus.isOutOfService || bus.serviceStatus === "not_in_service")
+    ) {
       continue;
     }
-
+    if (!includeUnverified && (cat === "unverified" || cat === "parked")) {
+      continue;
+    }
     const distToUserKm = Number(haversineKm(lat, lon, bus.lat, bus.lng).toFixed(2));
-
     // Pushpak airport service is queried city-wide; other routes respect radiusKm
     if (serviceType !== "pushpak" && distToUserKm > radiusKm) {
       continue;
     }
+    withinRadius.push({ bus, distToUserKm });
+  }
 
-    // Keep real ETA: if vehicle already has a TripUpdate-backed ETA to next stop keep it,
-    // otherwise compute ETA to nextStop (or user) strictly from real speed (null if stopped).
-    const etaToUser =
-      bus.hasTripUpdate && bus.etaMinutes !== null
+  const matched: BusTelemetry[] = [];
+  for (const { bus, distToUserKm } of withinRadius) {
+    if (serviceType) {
+      const busSvc = bus.serviceType;
+      if (serviceType === "ordinary") {
+        // Never drop buses with unknown/missing serviceType from ordinary/city
+        if (busSvc && busSvc !== "ordinary") continue;
+      } else if (busSvc !== serviceType) {
+        continue;
+      }
+    }
+
+    // Only verified Scheduled in service buses with plausible moving speed get ETAs
+    const canShowEta =
+      bus.verificationCategory === "scheduled_in_service" &&
+      !bus.isOutOfService &&
+      bus.serviceStatus !== "not_in_service" &&
+      !bus.isParked &&
+      bus.serviceStatus !== "parked" &&
+      !bus.scheduleUnavailable &&
+      bus.tripMatchMethod !== "unmatched" &&
+      bus.speedKmh >= MOVING_MIN_SPEED_KMH;
+
+    const etaToUser = !canShowEta
+      ? null
+      : bus.hasTripUpdate && bus.etaMinutes !== null
         ? bus.etaMinutes
-        : computeEtaMinutes({
-            distanceKm: bus.distanceKm > 0 ? bus.distanceKm : distToUserKm,
-            speedKmh: bus.speedKmh >= 2 ? bus.speedKmh : null,
-            nowUnix,
-          });
+        : bus.stops.length > 0 && bus.distanceKm > 0
+          ? bus.etaMinutes
+          : computeEtaMinutes({
+              distanceKm: distToUserKm,
+              speedKmh: bus.speedKmh,
+              nowUnix,
+            });
 
     matched.push({
       ...bus,
@@ -141,16 +206,62 @@ export async function queryNearbyBuses(params: {
     });
   }
 
-  matched.sort(
-    (a, b) =>
+  const categoryRank = (b: BusTelemetry): number => {
+    switch (b.verificationCategory) {
+      case "scheduled_in_service":
+        return 0;
+      case "moving_gps_only":
+        return 1;
+      case "unverified":
+        return 2;
+      case "parked":
+        return 3;
+      case "out_of_service":
+        return 4;
+      default:
+        return b.isOutOfService ? 4 : 1;
+    }
+  };
+
+  matched.sort((a, b) => {
+    const rDiff = categoryRank(a) - categoryRank(b);
+    if (rDiff !== 0) return rDiff;
+    return (
       a.distanceKm - b.distanceKm ||
       compareNullableEta(a.etaMinutes, b.etaMinutes)
-  );
+    );
+  });
+
+  const finalBuses = matched.slice(0, Math.max(1, limit));
+  const counts: NearbyFilterCounts = {
+    rawFeed: snapshot.rawVehicleCount,
+    afterHyderabad: snapshot.hyderabadVehicleCount,
+    scheduledInService: snapshot.categoryCounts.scheduledInService,
+    movingGpsOnly: snapshot.categoryCounts.movingGpsOnly,
+    parked: snapshot.categoryCounts.parked,
+    unverified: snapshot.categoryCounts.unverified,
+    outOfService: snapshot.categoryCounts.outOfService,
+    afterRadius: withinRadius.length,
+    afterServiceType: matched.length,
+    finalResponse: finalBuses.length,
+  };
+
+  console.info("[API /v1/buses/nearby] Filter pipeline counts", {
+    lat,
+    lon,
+    radiusKm,
+    limit,
+    serviceType: serviceType ?? "all",
+    includeOutOfService,
+    includeUnverified,
+    ...counts,
+  });
 
   return {
     ok: true,
-    buses: matched.slice(0, Math.max(1, limit)),
+    buses: finalBuses,
     stale: snapshot.stale,
+    counts,
   };
 }
 
@@ -231,16 +342,52 @@ export async function queryBusStopsTimeline(busId: string): Promise<
       ? Math.max(0, nowUnix - bus.gpsUpdatedAt)
       : bus.gpsAgeSeconds ?? null;
 
-  const isSignalLost = !liveBus || (ageSec !== null && ageSec >= 60);
-  const isTripEnded =
-    bus.lifecycleState === "trip_ended" || (ageSec !== null && ageSec >= 600);
-  const isBusStopped = bus.speedKmh < 2;
+  const liveThresholdSec = bus.liveThresholdSec ?? MIN_LIVE_THRESHOLD_SEC;
+  const isOutOfService =
+    Boolean(bus.isOutOfService) || bus.serviceStatus === "not_in_service";
+  const isParked =
+    Boolean(bus.isParked) || bus.serviceStatus === "parked";
+  const isSignalLost =
+    !isOutOfService &&
+    (bus.serviceStatus === "signal_lost" ||
+      !liveBus ||
+      (ageSec !== null && ageSec >= liveThresholdSec));
+  const isBusStopped = isParked || bus.speedKmh < MOVING_MIN_SPEED_KMH;
+  const tripMatchMethod = bus.tripMatchMethod ?? "unmatched";
+  const isMatchedTrip = tripMatchMethod !== "unmatched";
 
-  const tripUpdate = bus.tripId ? snap.tripUpdates.get(bus.tripId) : undefined;
-  const routeId = bus.routeId ?? (bus.tripId && gtfs ? gtfs.trips.get(bus.tripId)?.routeId : null);
+  const tripUpdate =
+    bus.tripId && isMatchedTrip && !isOutOfService
+      ? snap.tripUpdates.get(bus.tripId)
+      : undefined;
+  const routeId =
+    bus.routeId ?? (bus.tripId && gtfs && isMatchedTrip ? gtfs.trips.get(bus.tripId)?.routeId : null);
   const canonicalStops = routeId && gtfs ? gtfs.routeCanonicalStops.get(routeId) : undefined;
-  const tripWindow = bus.tripId && gtfs ? gtfs.tripWindows.get(bus.tripId) : undefined;
-  const tripStartSec = tripWindow ? tripWindow[0] : null;
+
+  // Compute exact effective first stop seconds via matchStaticTrip (respects >= 24:00:00 and repeating trips)
+  let tripStartSec: number | null = null;
+  if (isMatchedTrip && !isOutOfService && bus.tripId && gtfs) {
+    const stTrip = gtfs.trips.get(bus.tripId);
+    const stWin = gtfs.tripWindows.get(bus.tripId);
+    const stFreqs = gtfs.tripFrequencies.get(bus.tripId);
+    if (stTrip) {
+      const m = matchStaticTrip({
+        rtTripId: bus.tripId,
+        rtRouteId: bus.routeId,
+        rtStartDate: bus.diagnostics?.startDate,
+        rtStartTime: bus.diagnostics?.startTime,
+        staticTrip: {
+          tripId: bus.tripId,
+          routeId: stTrip.routeId,
+          firstSec: stWin ? stWin[0] : null,
+          lastSec: stWin ? stWin[1] : null,
+          frequencies: stFreqs,
+        },
+        nowUnix,
+      });
+      tripStartSec = m.matched ? m.effectiveFirstSec : null;
+    }
+  }
 
   interface WorkingStop {
     id: string;
@@ -283,16 +430,17 @@ export async function queryBusStopsTimeline(busId: string): Promise<
     }
   }
 
-  // Locate closest stop to current bus GPS position
-  let currentStopIndex = 0;
-  let minDist = Infinity;
-  for (let i = 0; i < workingStops.length; i++) {
-    const d = haversineKm(bus.lat, bus.lng, workingStops[i].lat, workingStops[i].lng);
-    if (d < minDist) {
-      minDist = d;
-      currentStopIndex = i;
-    }
-  }
+  // Project bus position onto the route shape to determine current/next stop
+  const shapePath = routeId && gtfs ? gtfs.routeShapes.get(routeId) : undefined;
+  const projection = findNextStopIndexOnShape({
+    busPos: { lat: bus.lat, lng: bus.lng },
+    stops: workingStops,
+    shape: shapePath && shapePath.length >= 2 ? shapePath : bus.routePath,
+  });
+  const currentStopIndex = projection.currentStopIndex;
+
+  const allowScheduledTimes = isMatchedTrip && !isOutOfService;
+  const allowEtas = !isOutOfService && !isParked && bus.speedKmh >= MOVING_MIN_SPEED_KMH;
 
   // Build cumulative distances along upcoming stops for accurate stop-to-stop ETAs
   const items: BusStopTimelineItem[] = [];
@@ -301,11 +449,17 @@ export async function queryBusStopsTimeline(busId: string): Promise<
   for (let i = 0; i < workingStops.length; i++) {
     const st = workingStops[i];
     const status: BusStopTimelineItem["status"] =
-      isTripEnded || i < currentStopIndex
-        ? "passed"
-        : i === currentStopIndex
-          ? "current"
-          : "upcoming";
+      isOutOfService
+        ? i < currentStopIndex
+          ? "passed"
+          : i === currentStopIndex
+            ? "current"
+            : "upcoming"
+        : i < currentStopIndex
+          ? "passed"
+          : i === currentStopIndex
+            ? "current"
+            : "upcoming";
 
     if (status === "current") {
       cumulativeKm = haversineKm(bus.lat, bus.lng, st.lat, st.lng);
@@ -315,26 +469,30 @@ export async function queryBusStopsTimeline(busId: string): Promise<
     }
 
     const scheduledTime =
-      tripStartSec !== null && st.offsetSec !== null
-        ? formatIstSecondsTo12h(tripStartSec + st.offsetSec)
+      allowScheduledTimes && tripStartSec !== null && st.offsetSec !== null
+        ? formatGtfsIst12h(tripStartSec + st.offsetSec)
         : null;
 
-    const stu =
-      tripUpdate?.stopUpdatesByStopId.get(st.id) ??
-      tripUpdate?.stopUpdatesBySeq.get(st.seq);
+    const stu = allowEtas
+      ? tripUpdate?.stopUpdatesByStopId.get(st.id) ??
+        tripUpdate?.stopUpdatesBySeq.get(st.seq)
+      : undefined;
     const tuArrivalUnix = stu?.arrivalUnix ?? stu?.departureUnix ?? null;
 
     let etaMinutes: number | null;
     let predictedArrivalTime: string | null = null;
     let isRealtimePrediction = false;
 
-    if (status === "passed") {
+    if (!allowEtas) {
+      etaMinutes = null;
+      predictedArrivalTime = null;
+    } else if (status === "passed") {
       etaMinutes = 0;
       predictedArrivalTime = scheduledTime;
     } else {
       etaMinutes = computeEtaMinutes({
         distanceKm: cumulativeKm,
-        speedKmh: bus.speedKmh >= 2 ? bus.speedKmh : null,
+        speedKmh: bus.speedKmh,
         tripUpdateArrivalUnix: tuArrivalUnix,
         nowUnix,
       });
@@ -363,18 +521,35 @@ export async function queryBusStopsTimeline(busId: string): Promise<
     });
   }
 
-  const timelineStatus: BusStopsTimelineResponse["status"] = isTripEnded
-    ? "trip_ended"
+  const serviceStatus = isOutOfService
+    ? "not_in_service"
     : isSignalLost
       ? "signal_lost"
-      : isBusStopped
-        ? "stopped"
+      : isParked
+        ? "parked"
         : "live";
 
-  const statusMessage = isTripEnded
-    ? "Trip ended"
+  const timelineStatus: BusStopsTimelineResponse["status"] = isOutOfService
+    ? "not_in_service"
+    : isSignalLost
+      ? "signal_lost"
+      : isParked
+        ? "parked"
+        : isBusStopped
+          ? "stopped"
+          : "live";
+
+  const statusMessage = isOutOfService
+    ? NOT_IN_SERVICE_NOTE
     : isSignalLost
       ? "Signal lost"
+      : isParked
+        ? PARKED_NOTE
+        : null;
+
+  const sanitizedDelayMins =
+    !isOutOfService && isMatchedTrip && typeof bus.actualDelayMins === "number"
+      ? bus.actualDelayMins
       : null;
 
   return {
@@ -387,15 +562,20 @@ export async function queryBusStopsTimeline(busId: string): Promise<
       tripId: bus.tripId ?? null,
       source,
       status: timelineStatus,
+      serviceStatus,
+      tripMatchMethod,
       statusMessage,
       gpsAgeSeconds: ageSec,
       isBusStopped,
+      isParked,
+      isOutOfService,
       currentStopIndex,
       progressRatio:
         items.length > 1
           ? Number((currentStopIndex / (items.length - 1)).toFixed(3))
           : 0,
-      mlPredictedDelayMins: bus.delayMinutes,
+      mlPredictedDelayMins: sanitizedDelayMins ?? 0,
+      actualDelayMins: sanitizedDelayMins,
       stops: items,
       stale: snap.stale,
     },
@@ -638,7 +818,11 @@ export async function querySearchTransit(
     waitForGtfsStatic(8000),
   ]);
 
-  const liveFleet = feedRes.ok ? feedRes.snapshot.buses : [];
+  const liveFleet = feedRes.ok
+    ? feedRes.snapshot.buses.filter(
+        (b) => !b.isOutOfService && b.serviceStatus !== "not_in_service"
+      )
+    : [];
   const stale = feedRes.ok ? feedRes.snapshot.stale : false;
 
   const matchedBuses = liveFleet
@@ -731,7 +915,11 @@ export async function queryTripPlan(params: {
     waitForGtfsStatic(8000),
   ]);
 
-  const liveFleet = feedRes.ok ? feedRes.snapshot.buses : [];
+  const liveFleet = feedRes.ok
+    ? feedRes.snapshot.buses.filter(
+        (b) => !b.isOutOfService && b.serviceStatus !== "not_in_service"
+      )
+    : [];
   const fromMatches =
     typeof params.fromLat === "number" &&
     typeof params.fromLon === "number" &&
@@ -1021,7 +1209,11 @@ export async function queryRoadGeometry(coordsParam: string): Promise<{
 
 export async function queryAnalyticsOverview(): Promise<AnalyticsOverview> {
   const feedRes = await getLiveTransitSnapshot();
-  const fleet = feedRes.ok ? feedRes.snapshot.buses : [];
+  const fleet = feedRes.ok
+    ? feedRes.snapshot.buses.filter(
+        (b) => !b.isOutOfService && b.serviceStatus !== "not_in_service"
+      )
+    : [];
   const total = fleet.length;
   const avgSpeed =
     total > 0
@@ -1100,7 +1292,11 @@ export async function queryVoiceAssistant(
   req: VoiceQueryRequest
 ): Promise<VoiceQueryResponse> {
   const feedRes = await getLiveTransitSnapshot();
-  const fleet = feedRes.ok ? feedRes.snapshot.buses : [];
+  const fleet = feedRes.ok
+    ? feedRes.snapshot.buses.filter(
+        (b) => !b.isOutOfService && b.serviceStatus !== "not_in_service"
+      )
+    : [];
   const q = req.query.trim();
   const lang = req.language ?? "EN";
 

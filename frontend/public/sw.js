@@ -1,4 +1,4 @@
-const SHELL_CACHE = "smartbus-shell-v1";
+const SHELL_CACHE = "smartbus-shell-v2";
 const SHELL_ASSETS = [
   "/manifest.json",
   "/icons/icon-192.png",
@@ -37,19 +37,18 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
 
-  // Strict network-only for APIs, WebSockets, HMR, and cross-origin requests (Google Maps / telemetry)
+  // Strict network-only for Next.js bundles/HMR, APIs, WebSockets, and cross-origin requests
   if (
     url.origin !== self.location.origin ||
+    url.pathname.startsWith("/_next/") ||
     url.pathname.startsWith("/api/") ||
-    url.pathname.startsWith("/ws/") ||
-    url.pathname.startsWith("/_next/webpack-hmr")
+    url.pathname.startsWith("/ws/")
   ) {
     return;
   }
 
-  // Cache-first with background refresh for static assets & icons
+  // Cache-first with background refresh only for static icons & manifest
   if (
-    url.pathname.startsWith("/_next/static/") ||
     url.pathname.startsWith("/icons/") ||
     url.pathname === "/manifest.json"
   ) {
@@ -63,7 +62,7 @@ self.addEventListener("fetch", (event) => {
               }
               return res;
             })
-            .catch(() => cached);
+            .catch(() => cached || Response.error());
           return cached || networkPromise;
         })
       )
@@ -71,7 +70,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first for HTML pages so latest routes/SSR always win when online
+  // Network-first for HTML navigations with safe fallback Response
   if (req.mode === "navigate") {
     event.respondWith(
       fetch(req)
@@ -82,7 +81,12 @@ self.addEventListener("fetch", (event) => {
           }
           return res;
         })
-        .catch(() => caches.match(req).then((c) => c || caches.match("/")))
+        .catch(() =>
+          caches
+            .match(req)
+            .then((c) => c || caches.match("/"))
+            .then((c) => c || Response.error())
+        )
     );
   }
 });

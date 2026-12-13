@@ -4,6 +4,10 @@ import "./globals.css";
 import { TransitProvider } from "@/context/TransitContext";
 import { MapsProvider } from "@/components/map/MapsProvider";
 import { PwaServiceWorker } from "@/components/pwa/PwaServiceWorker";
+import {
+  resolveServerGoogleMapsApiKey,
+  resolveServerGoogleMapsMapId,
+} from "@/lib/mapsConfig";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -44,25 +48,17 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const mapsApiKey = (
-    process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ||
-    process.env.GOOGLE_MAPS_API_KEY ||
-    ""
-  ).trim();
-  const mapsMapId = (
-    process.env.NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID ||
-    process.env.GOOGLE_MAPS_MAP_ID ||
-    "DEMO_MAP_ID"
-  ).trim();
+  const mapsApiKey = resolveServerGoogleMapsApiKey();
+  const mapsMapId = resolveServerGoogleMapsMapId();
 
   return (
     <html lang="en" className={inter.variable} suppressHydrationWarning>
-      <body className="h-[100dvh] w-full overflow-hidden bg-canvas text-ink antialiased selection:bg-brand selection:text-white">
+      <body className="flex h-[100dvh] w-full flex-col overflow-hidden bg-canvas text-ink antialiased selection:bg-brand selection:text-white">
         <MapsProvider initialApiKey={mapsApiKey} initialMapId={mapsMapId}>
           <TransitProvider>
             <PwaServiceWorker />
             {/* Responsive shell: full-screen mobile (<768px) and full-bleed desktop (>=768px) */}
-            <div className="relative flex h-[100dvh] w-full flex-col overflow-hidden bg-canvas">
+            <div className="relative flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-canvas">
               {children}
             </div>
           </TransitProvider>

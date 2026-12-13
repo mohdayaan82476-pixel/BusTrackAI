@@ -1,6 +1,18 @@
 import type { BusTelemetry, LatLng } from "@/types/transit";
+import {
+  computeAdaptiveLiveThresholdSec,
+  DEFAULT_FLEET_MEDIAN_PING_SEC,
+  MAX_SERVER_PING_HISTORY,
+  MIN_LIVE_THRESHOLD_SEC,
+  MIN_PINGS_FOR_BUS_MEDIAN,
+  MOVING_MIN_SPEED_KMH,
+} from "./transitPlausibility.ts";
 
-export type LifecyclePhase = "LIVE" | "SIGNAL_LOST" | "TRIP_ENDED";
+export type LifecyclePhase =
+  | "LIVE"
+  | "SIGNAL_LOST"
+  | "PARKED"
+  | "NOT_IN_SERVICE";
 
 export interface TelemetryTimestampInfo {
   raw: string | number | null;
@@ -17,11 +29,13 @@ export interface BusTrackerLifecycleState {
   isStoppedConfirmed: boolean;
   lastKnownTimestampMs: number;
   lastLiveSeenMs: number;
-  /** Up to the last 6 distinct ascending telemetry ping timestamps (5 intervals). */
+  /** Up to the last 10 distinct ascending telemetry ping timestamps (ms). */
   pingTimestampsMs: number[];
-  /** Median interval in seconds across the last <=5 ping gaps, or null if <2 pings. */
+  /** Per-bus median interval in seconds (>= 3 pings), or null when < 3 pings. */
   medianPingIntervalSec: number | null;
-  /** Adaptive LIVE threshold: max(60s, 2.5 * medianPingIntervalSec). */
+  /** Fleet-wide median ping interval in seconds (default 150s). */
+  fleetMedianPingIntervalSec: number;
+  /** Adaptive LIVE threshold: max(300s, 2.5 * effectiveMedianSec). */
   liveThresholdSec: number;
   /** Last computed age in seconds from telemetry timestamp (not fetch time). */
   lastComputedAgeSec: number;
@@ -36,10 +50,8 @@ export type LifecyclePollInput =
   | { kind: "error"; nowMs?: number };
 
 const IST_OFFSET_MS = 5.5 * 3600 * 1000;
-const MIN_LIVE_THRESHOLD_SEC = 60;
-const ADAPTIVE_INTERVAL_MULTIPLIER = 2.5;
 const SIGNAL_LOST_MAX_SEC = 600; // 10 minutes
-const MAX_STORED_PINGS = 6; // 6 timestamps = 5 inter-ping intervals
+const MAX_STORED_PINGS = MAX_SERVER_PING_HISTORY; // Keep up to 10 pings
 
 // Per-bus ping timestamp history so reopening the same bus retains its cadence
 const busPingHistoryMap = new Map<string, number[]>();
@@ -128,7 +140,35 @@ export function extractTelemetryTimestamp(
 }
 
 /**
- * Records a new ascending ping timestamp and keeps at most the last 6 pings (5 intervals).
+ * Merges and deduplicates ascending ping timestamps (ms), keeping the last `MAX_STORED_PINGS`.
+ */
+export function mergePingTimestampsMs(
+  existingMs: number[],
+  serverPingsSec?: number[] | null,
+  latestTsMs?: number | null
+): number[] {
+  const unique = new Set<number>();
+  for (const ts of existingMs) {
+    if (Number.isFinite(ts) && ts > 0) unique.add(Math.round(ts));
+  }
+  if (Array.isArray(serverPingsSec)) {
+    for (const sec of serverPingsSec) {
+      if (typeof sec === "number" && Number.isFinite(sec) && sec > 0) {
+        unique.add(sec < 1_000_000_000_000 ? Math.round(sec * 1000) : Math.round(sec));
+      }
+    }
+  }
+  if (typeof latestTsMs === "number" && Number.isFinite(latestTsMs) && latestTsMs > 0) {
+    unique.add(Math.round(latestTsMs));
+  }
+  const sorted = Array.from(unique).sort((a, b) => a - b);
+  return sorted.length > MAX_STORED_PINGS
+    ? sorted.slice(sorted.length - MAX_STORED_PINGS)
+    : sorted;
+}
+
+/**
+ * Records a new ascending ping timestamp and keeps at most the last 10 pings.
  */
 export function appendPingTimestamp(
   history: number[],
@@ -145,36 +185,32 @@ export function appendPingTimestamp(
 }
 
 /**
- * Computes the median interval (in seconds) between consecutive ping timestamps
- * (up to the last 5 intervals). Returns null when fewer than 2 distinct pings exist.
+ * Computes the median interval (in seconds) between consecutive ping timestamps.
+ * Returns null unless there are at least `MIN_PINGS_FOR_BUS_MEDIAN` (3) distinct pings.
  */
 export function computeMedianPingIntervalSec(
   pingTimestampsMs: number[]
 ): number | null {
-  if (pingTimestampsMs.length < 2) return null;
-  const intervals: number[] = [];
-  for (let i = 1; i < pingTimestampsMs.length; i++) {
-    const dtSec = (pingTimestampsMs[i] - pingTimestampsMs[i - 1]) / 1000;
-    if (dtSec > 0 && Number.isFinite(dtSec)) {
-      intervals.push(dtSec);
-    }
-  }
-  if (intervals.length === 0) return null;
-  const recent = intervals.slice(-5).sort((a, b) => a - b);
-  const mid = Math.floor(recent.length / 2);
-  if (recent.length % 2 === 1) {
-    return recent[mid];
-  }
-  return (recent[mid - 1] + recent[mid]) / 2;
+  if (pingTimestampsMs.length < MIN_PINGS_FOR_BUS_MEDIAN) return null;
+  const sec = pingTimestampsMs.map((ms) => Math.round(ms / 1000));
+  return computeAdaptiveLiveThresholdSec({
+    busPingTimestampsSec: sec,
+  }).busMedianSec;
 }
 
 /**
- * Dynamic LIVE threshold: max(60s, 2.5 * median ping interval).
+ * Dynamic LIVE threshold: max(300s, 2.5 * effectiveMedianSec).
+ * Uses fleetMedianSec (default 150s) when the bus has fewer than 3 pings.
  */
-export function computeLiveThresholdSec(pingTimestampsMs: number[]): number {
-  const median = computeMedianPingIntervalSec(pingTimestampsMs);
-  if (median === null) return MIN_LIVE_THRESHOLD_SEC;
-  return Math.max(MIN_LIVE_THRESHOLD_SEC, ADAPTIVE_INTERVAL_MULTIPLIER * median);
+export function computeLiveThresholdSec(
+  pingTimestampsMs: number[],
+  fleetMedianPingIntervalSec = DEFAULT_FLEET_MEDIAN_PING_SEC
+): number {
+  const sec = pingTimestampsMs.map((ms) => Math.round(ms / 1000));
+  return computeAdaptiveLiveThresholdSec({
+    busPingTimestampsSec: sec,
+    fleetMedianPingIntervalSec,
+  }).liveThresholdSec;
 }
 
 /**
@@ -191,7 +227,8 @@ export function computeTelemetryAgeSec(
 }
 
 /**
- * Logs raw telemetry timestamp, parsed Asia/Kolkata time, computed age, and adaptive threshold.
+ * Logs full STEP 1 diagnostics for the selected bus:
+ * trip descriptor, match method, scheduled window, last pings, speed history, and signal threshold.
  */
 export function logSelectedBusSignal(
   bus: BusTelemetry,
@@ -206,18 +243,31 @@ export function logSelectedBusSignal(
       nowMs
     ).toFixed(1)
   );
-  console.info("[SmartBus Signal]", {
-    busId: bus.id,
+  const diag = bus.diagnostics;
+  console.info("[SmartBus Diagnostics]", {
+    vehicleId: diag?.vehicleId ?? bus.id,
     routeNumber: bus.routeNumber,
+    tripId: diag?.tripId ?? bus.tripId ?? null,
+    routeId: diag?.routeId ?? bus.routeId ?? null,
+    startDate: diag?.startDate ?? null,
+    startTime: diag?.startTime ?? null,
+    tripMatchMethod: diag?.tripMatchMethod ?? bus.tripMatchMethod ?? "unmatched",
+    matchedTripFirstStopTime: diag?.matchedTripFirstStopTime ?? null,
+    matchedTripLastStopTime: diag?.matchedTripLastStopTime ?? null,
+    matchedTripFirstStopIST: diag?.matchedTripFirstStopIST ?? bus.scheduledStartIST ?? null,
+    matchedTripLastStopIST: diag?.matchedTripLastStopIST ?? bus.scheduledEndIST ?? null,
+    plausibilityReason: diag?.plausibilityReason ?? null,
+    rawDelayMins: diag?.rawDelayMins ?? null,
     rawTimestamp: tsInfo.raw,
     timestampField: tsInfo.source,
     parsedTimeIST: tsInfo.parsedIST,
     ageSeconds: ageSec,
-    backendGpsAgeSeconds: bus.gpsAgeSeconds ?? null,
-    medianPingIntervalSec:
-      state.medianPingIntervalSec !== null
-        ? Number(state.medianPingIntervalSec.toFixed(1))
-        : null,
+    displacementMeters10m: diag?.displacementMeters10m ?? null,
+    routeProgressMeters10m: diag?.routeProgressMeters10m ?? null,
+    speedHistoryKmh: diag?.lastPings.map((p) => p.speedKmh) ?? [bus.speedKmh],
+    lastPingsCount: diag?.lastPings.length ?? state.pingTimestampsMs.length,
+    busMedianPingIntervalSec: state.medianPingIntervalSec,
+    fleetMedianPingIntervalSec: state.fleetMedianPingIntervalSec,
     liveThresholdSec: Number(state.liveThresholdSec.toFixed(1)),
     phase: state.phase,
   });
@@ -289,12 +339,53 @@ export function clearCachedPingHistory(busId?: string): void {
   }
 }
 
+function resolvePhaseFromBus(params: {
+  bus: BusTelemetry;
+  ageSec: number;
+  liveThresholdSec: number;
+  nowMs: number;
+  hasTimestamp: boolean;
+}): LifecyclePhase {
+  const { bus, ageSec, liveThresholdSec, nowMs, hasTimestamp } = params;
+
+  if (
+    bus.serviceStatus === "not_in_service" ||
+    bus.isOutOfService ||
+    bus.tripCompleted ||
+    bus.lifecycleState === "trip_ended"
+  ) {
+    return "NOT_IN_SERVICE";
+  }
+
+  if (hasTimestamp && ageSec >= liveThresholdSec) {
+    const schedEndMs =
+      typeof bus.diagnostics?.scheduledEndUnix === "number"
+        ? bus.diagnostics.scheduledEndUnix * 1000
+        : parseScheduledIstEndMs(bus.scheduledEndIST, nowMs);
+    const schedPassed = schedEndMs !== null && nowMs >= schedEndMs;
+    if (ageSec >= SIGNAL_LOST_MAX_SEC && schedPassed && isNearFinalStop(bus, 300)) {
+      return "NOT_IN_SERVICE";
+    }
+    return "SIGNAL_LOST";
+  }
+
+  if (bus.serviceStatus === "parked" || bus.isParked) {
+    return "PARKED";
+  }
+
+  return "LIVE";
+}
+
 export function createInitialLifecycleState(
   initialBus: BusTelemetry | null = null,
   nowMs = Date.now(),
   initialPingHistory?: number[]
 ): BusTrackerLifecycleState {
   if (!initialBus) {
+    const defaultThreshold = Math.max(
+      MIN_LIVE_THRESHOLD_SEC,
+      2.5 * DEFAULT_FLEET_MEDIAN_PING_SEC
+    );
     return {
       bus: null,
       phase: "LIVE",
@@ -305,7 +396,8 @@ export function createInitialLifecycleState(
       lastLiveSeenMs: nowMs,
       pingTimestampsMs: [],
       medianPingIntervalSec: null,
-      liveThresholdSec: MIN_LIVE_THRESHOLD_SEC,
+      fleetMedianPingIntervalSec: DEFAULT_FLEET_MEDIAN_PING_SEC,
+      liveThresholdSec: defaultThreshold,
       lastComputedAgeSec: 0,
       reconnecting: false,
       missingToastMessage: null,
@@ -315,38 +407,47 @@ export function createInitialLifecycleState(
   const tsInfo = extractTelemetryTimestamp(initialBus);
   const tsMs = tsInfo.parsedMs ?? 0;
   const seededHistory = initialPingHistory ?? getCachedPingHistory(initialBus.id);
-  const pingTimestampsMs = appendPingTimestamp(seededHistory, tsMs || null);
-  const medianPingIntervalSec = computeMedianPingIntervalSec(pingTimestampsMs);
-  const liveThresholdSec = computeLiveThresholdSec(pingTimestampsMs);
+  const pingTimestampsMs = mergePingTimestampsMs(
+    seededHistory,
+    initialBus.pingTimestampsSec,
+    tsMs || null
+  );
+  const fleetMedianPingIntervalSec =
+    typeof initialBus.fleetMedianPingIntervalSec === "number" &&
+    initialBus.fleetMedianPingIntervalSec > 0
+      ? initialBus.fleetMedianPingIntervalSec
+      : DEFAULT_FLEET_MEDIAN_PING_SEC;
+
+  const sig = computeAdaptiveLiveThresholdSec({
+    busPingTimestampsSec: pingTimestampsMs.map((ms) => Math.round(ms / 1000)),
+    fleetMedianPingIntervalSec,
+  });
 
   // Compute age strictly from telemetry timestamp (never from fetch time)
   const ageSec = tsMs > 0 ? computeTelemetryAgeSec(tsMs, nowMs) : 0;
 
-  let phase: LifecyclePhase;
-  if (initialBus.tripCompleted || initialBus.lifecycleState === "trip_ended") {
-    phase = "TRIP_ENDED";
-  } else if (tsMs > 0 && ageSec >= liveThresholdSec) {
-    const schedEndMs = parseScheduledIstEndMs(initialBus.scheduledEndIST, nowMs);
-    const schedPassed = schedEndMs !== null && nowMs >= schedEndMs;
-    phase =
-      ageSec >= SIGNAL_LOST_MAX_SEC && schedPassed && isNearFinalStop(initialBus, 300)
-        ? "TRIP_ENDED"
-        : "SIGNAL_LOST";
-  } else {
-    phase = "LIVE";
-  }
+  const phase = resolvePhaseFromBus({
+    bus: initialBus,
+    ageSec,
+    liveThresholdSec: sig.liveThresholdSec,
+    nowMs,
+    hasTimestamp: tsMs > 0,
+  });
 
   return {
     bus: initialBus,
     phase,
     consecutiveMissingPolls: 0,
-    zeroSpeedStreak: initialBus.speedKmh <= 0.5 ? 1 : 0,
-    isStoppedConfirmed: initialBus.motionState === "stopped",
+    zeroSpeedStreak:
+      initialBus.diagnostics?.zeroSpeedStreak ??
+      (initialBus.speedKmh < MOVING_MIN_SPEED_KMH ? 1 : 0),
+    isStoppedConfirmed: Boolean(initialBus.isParked || initialBus.serviceStatus === "parked"),
     lastKnownTimestampMs: tsMs,
     lastLiveSeenMs: tsMs || nowMs,
     pingTimestampsMs,
-    medianPingIntervalSec,
-    liveThresholdSec,
+    medianPingIntervalSec: sig.busMedianSec,
+    fleetMedianPingIntervalSec: sig.fleetMedianSec,
+    liveThresholdSec: sig.liveThresholdSec,
     lastComputedAgeSec: ageSec,
     reconnecting: false,
     missingToastMessage: null,
@@ -354,12 +455,11 @@ export function createInitialLifecycleState(
 }
 
 /**
- * Pure 3-state telemetry lifecycle reducer with adaptive per-bus ping cadence:
- * - Tracks up to the last 5 inter-ping intervals per bus.
- * - LIVE: age < max(60s, 2.5 * medianPingIntervalSec)
- * - SIGNAL_LOST: liveThresholdSec <= age < 10 min (or 3 consecutive missing polls)
- * - TRIP_ENDED: explicit trip completion OR age/missing >= 10 min AND scheduled end passed AND <=300m of final stop
- * - Errors / empty responses NEVER end or lose the trip; they retain last known data with reconnecting=true.
+ * Pure 4-state telemetry lifecycle reducer with server-seeded ping cadence & fleet median:
+ * - NOT_IN_SERVICE: stale trip (>20m past scheduled end), |delay| > 45m, after route end + 30m
+ * - SIGNAL_LOST: age >= max(300s, 2.5 * effectiveMedianSec) (never under 5 min)
+ * - PARKED: displacement < 100m over 10 min OR speed == 0 for 3+ pings
+ * - LIVE: moving/active with fresh ping
  */
 export function reduceBusLifecycle(
   prev: BusTrackerLifecycleState,
@@ -385,7 +485,7 @@ export function reduceBusLifecycle(
     const missingMs = Math.max(0, localNowMs - referenceTs);
     const ageSec = missingMs / 1000;
 
-    if (prev.phase === "TRIP_ENDED") {
+    if (prev.phase === "NOT_IN_SERVICE") {
       return {
         ...prev,
         consecutiveMissingPolls: nextMissing,
@@ -394,7 +494,8 @@ export function reduceBusLifecycle(
       };
     }
 
-    if (prev.phase === "LIVE" && nextMissing < 3 && ageSec < prev.liveThresholdSec) {
+    // Never flip to SIGNAL_LOST while telemetry age is below the adaptive threshold (>= 300s)
+    if (ageSec < prev.liveThresholdSec && nextMissing < 3) {
       return {
         ...prev,
         consecutiveMissingPolls: nextMissing,
@@ -403,31 +504,40 @@ export function reduceBusLifecycle(
       };
     }
 
-    const schedEndMs = parseScheduledIstEndMs(
-      prev.bus?.scheduledEndIST,
-      localNowMs
-    );
+    const schedEndMs =
+      typeof prev.bus?.diagnostics?.scheduledEndUnix === "number"
+        ? prev.bus.diagnostics.scheduledEndUnix * 1000
+        : parseScheduledIstEndMs(prev.bus?.scheduledEndIST, localNowMs);
     const schedPassed = schedEndMs !== null && localNowMs >= schedEndMs;
     const atTerminal = isNearFinalStop(prev.bus, 300);
 
     if (missingMs >= SIGNAL_LOST_MAX_SEC * 1000 && schedPassed && atTerminal) {
       return {
         ...prev,
-        phase: "TRIP_ENDED",
+        phase: "NOT_IN_SERVICE",
         consecutiveMissingPolls: nextMissing,
         lastComputedAgeSec: ageSec,
         reconnecting: false,
       };
     }
 
+    if (ageSec >= prev.liveThresholdSec) {
+      return {
+        ...prev,
+        phase: "SIGNAL_LOST",
+        consecutiveMissingPolls: nextMissing,
+        lastComputedAgeSec: ageSec,
+        reconnecting: false,
+        missingToastMessage:
+          missingMs >= 300_000 ? "Bus no longer live" : prev.missingToastMessage,
+      };
+    }
+
     return {
       ...prev,
-      phase: "SIGNAL_LOST",
       consecutiveMissingPolls: nextMissing,
       lastComputedAgeSec: ageSec,
       reconnecting: false,
-      missingToastMessage:
-        missingMs >= 120_000 ? "Bus no longer live" : prev.missingToastMessage,
     };
   }
 
@@ -452,98 +562,67 @@ export function reduceBusLifecycle(
     };
   }
 
-  const nextPings = appendPingTimestamp(
+  const nextPings = mergePingTimestampsMs(
     prev.pingTimestampsMs,
+    incoming.pingTimestampsSec,
     incomingTsMs > 0 ? incomingTsMs : null
   );
-  const medianPingIntervalSec = computeMedianPingIntervalSec(nextPings);
-  const liveThresholdSec = computeLiveThresholdSec(nextPings);
+  const fleetMedianPingIntervalSec =
+    typeof incoming.fleetMedianPingIntervalSec === "number" &&
+    incoming.fleetMedianPingIntervalSec > 0
+      ? incoming.fleetMedianPingIntervalSec
+      : prev.fleetMedianPingIntervalSec || DEFAULT_FLEET_MEDIAN_PING_SEC;
+
+  const sig = computeAdaptiveLiveThresholdSec({
+    busPingTimestampsSec: nextPings.map((ms) => Math.round(ms / 1000)),
+    fleetMedianPingIntervalSec,
+  });
 
   // Compute age strictly from the telemetry timestamp against localNowMs (never fetch time)
   const ageSec =
     incomingTsMs > 0 ? computeTelemetryAgeSec(incomingTsMs, localNowMs) : 0;
 
-  if (incoming.tripCompleted || incoming.lifecycleState === "trip_ended") {
-    return {
-      ...prev,
-      bus: incoming,
-      phase: "TRIP_ENDED",
-      consecutiveMissingPolls: 0,
-      lastKnownTimestampMs: incomingTsMs,
-      pingTimestampsMs: nextPings,
-      medianPingIntervalSec,
-      liveThresholdSec,
-      lastComputedAgeSec: ageSec,
-      reconnecting: false,
-    };
-  }
-
-  const zeroStreak = incoming.speedKmh <= 0.5 ? prev.zeroSpeedStreak + 1 : 0;
-  const isStoppedConfirmed =
-    zeroStreak >= 2 ||
-    (incoming.motionState === "stopped" &&
-      incoming.speedKmh <= 0.5 &&
-      zeroStreak >= 2);
-
-  if (ageSec < liveThresholdSec) {
-    return {
-      bus: incoming,
-      phase: "LIVE",
-      consecutiveMissingPolls: 0,
-      zeroSpeedStreak: zeroStreak,
-      isStoppedConfirmed,
-      lastKnownTimestampMs: incomingTsMs,
-      lastLiveSeenMs: incomingTsMs || localNowMs,
-      pingTimestampsMs: nextPings,
-      medianPingIntervalSec,
-      liveThresholdSec,
-      lastComputedAgeSec: ageSec,
-      reconnecting: false,
-      missingToastMessage: null,
-    };
-  }
-
-  const schedEndMs = parseScheduledIstEndMs(
-    incoming.scheduledEndIST,
-    localNowMs
+  const zeroStreak =
+    typeof incoming.diagnostics?.zeroSpeedStreak === "number"
+      ? incoming.diagnostics.zeroSpeedStreak
+      : incoming.speedKmh < MOVING_MIN_SPEED_KMH
+        ? prev.zeroSpeedStreak + 1
+        : 0;
+  const isStoppedConfirmed = Boolean(
+    incoming.isParked || incoming.serviceStatus === "parked" || zeroStreak >= 3
   );
-  const schedPassed = schedEndMs !== null && localNowMs >= schedEndMs;
-  if (
-    ageSec >= SIGNAL_LOST_MAX_SEC &&
-    schedPassed &&
-    isNearFinalStop(incoming, 300)
-  ) {
-    return {
-      ...prev,
-      bus: incoming,
-      phase: "TRIP_ENDED",
-      consecutiveMissingPolls: 0,
-      zeroSpeedStreak: zeroStreak,
-      isStoppedConfirmed,
-      lastKnownTimestampMs: incomingTsMs,
-      pingTimestampsMs: nextPings,
-      medianPingIntervalSec,
-      liveThresholdSec,
-      lastComputedAgeSec: ageSec,
-      reconnecting: false,
-    };
-  }
+
+  const phase = resolvePhaseFromBus({
+    bus: incoming,
+    ageSec,
+    liveThresholdSec: sig.liveThresholdSec,
+    nowMs: localNowMs,
+    hasTimestamp: incomingTsMs > 0,
+  });
 
   return {
-    ...prev,
     bus: incoming,
-    phase: "SIGNAL_LOST",
+    phase,
     consecutiveMissingPolls: 0,
     zeroSpeedStreak: zeroStreak,
     isStoppedConfirmed,
     lastKnownTimestampMs: incomingTsMs,
+    lastLiveSeenMs:
+      phase === "LIVE" || phase === "PARKED"
+        ? incomingTsMs || localNowMs
+        : prev.lastLiveSeenMs,
     pingTimestampsMs: nextPings,
-    medianPingIntervalSec,
-    liveThresholdSec,
+    medianPingIntervalSec: sig.busMedianSec,
+    fleetMedianPingIntervalSec: sig.fleetMedianSec,
+    liveThresholdSec: sig.liveThresholdSec,
     lastComputedAgeSec: ageSec,
     reconnecting: false,
     missingToastMessage:
-      ageSec >= 120 ? "Bus no longer live" : prev.missingToastMessage,
+      phase === "SIGNAL_LOST" && ageSec >= 300
+        ? "Bus no longer live"
+        : phase === "LIVE"
+          ? null
+          : prev.missingToastMessage,
   };
 }
 
@@ -553,3 +632,4 @@ export function formatSignalAgeLabel(ageSeconds: number): string {
   const mins = Math.max(1, Math.round(sec / 60));
   return `${mins} min ago`;
 }
+

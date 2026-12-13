@@ -32,6 +32,7 @@ interface NearbyBusesSheetProps {
   isNightServiceIST?: boolean;
   loadingLiveFeed?: boolean;
   feedError?: boolean;
+  feedErrorReason?: string | null;
   onRetry?: () => void;
   onExpandArea?: () => void;
   onViewMorningSchedule?: () => void;
@@ -41,6 +42,13 @@ interface NearbyBusesSheetProps {
   onCloseDetail?: () => void;
   onRoutePathReady?: (bus: BusTelemetry) => void;
   onScrollFreezeChange?: (frozen: boolean) => void;
+  showOutOfService?: boolean;
+  onToggleOutOfService?: (show: boolean) => void;
+  outOfServiceCount?: number;
+  showUnverified?: boolean;
+  onToggleUnverified?: (show: boolean) => void;
+  unverifiedCount?: number;
+  isUpdatingFeed?: boolean;
 }
 
 const SNAP_HEIGHT: Record<SheetSnap, string> = {
@@ -59,6 +67,7 @@ export function NearbyBusesSheet({
   isNightServiceIST = false,
   loadingLiveFeed = false,
   feedError = false,
+  feedErrorReason = null,
   onRetry,
   onExpandArea,
   onViewMorningSchedule,
@@ -68,11 +77,28 @@ export function NearbyBusesSheet({
   onCloseDetail,
   onRoutePathReady,
   onScrollFreezeChange,
+  showOutOfService = false,
+  onToggleOutOfService,
+  outOfServiceCount = 0,
+  showUnverified = false,
+  onToggleUnverified,
+  unverifiedCount = 0,
+  isUpdatingFeed = false,
 }: NearbyBusesSheetProps) {
   const [snap, setSnap] = useState<SheetSnap>("half");
+  const [debouncedCount, setDebouncedCount] = useState<number>(buses.length);
   const listRef = useRef<HTMLDivElement | null>(null);
   const savedScrollRef = useRef<number>(0);
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (debouncedCount === 0 && buses.length > 0) {
+      setDebouncedCount(buses.length);
+      return;
+    }
+    const t = setTimeout(() => setDebouncedCount(buses.length), 300);
+    return () => clearTimeout(t);
+  }, [buses.length, debouncedCount]);
 
   useEffect(() => {
     if (detailMode) {
@@ -173,8 +199,13 @@ export function NearbyBusesSheet({
               className="flex min-h-[36px] min-w-0 items-center gap-1.5 text-left"
             >
               <h2 className="truncate text-[14px] font-semibold text-ink tabular-nums">
-                {buses.length} {buses.length === 1 ? "bus" : "buses"} nearby
+                {debouncedCount} {debouncedCount === 1 ? "bus" : "buses"} nearby
               </h2>
+              {isUpdatingFeed && (
+                <span className="inline-flex shrink-0 items-center rounded-pill border border-line bg-subtle px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                  Updating...
+                </span>
+              )}
               {snap === "full" ? (
                 <ChevronDown className="h-4 w-4 shrink-0 text-muted" />
               ) : (
@@ -182,6 +213,44 @@ export function NearbyBusesSheet({
               )}
             </button>
           </div>
+
+          {/* Visibility toggles (hidden by default) */}
+          {((onToggleUnverified && (unverifiedCount > 0 || showUnverified)) ||
+            (onToggleOutOfService && (outOfServiceCount > 0 || showOutOfService))) && (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className="mb-2 flex shrink-0 flex-wrap items-center gap-1.5"
+            >
+              {onToggleUnverified && (unverifiedCount > 0 || showUnverified) && (
+                <label className="flex cursor-pointer items-center gap-1.5 rounded-chip border border-line bg-canvas px-2 py-1 text-[11px] font-medium text-muted">
+                  <input
+                    type="checkbox"
+                    checked={showUnverified}
+                    onChange={(e) => onToggleUnverified(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-line accent-brand"
+                  />
+                  <span className="whitespace-nowrap">
+                    Show unverified buses
+                    {unverifiedCount > 0 ? ` (${unverifiedCount})` : ""}
+                  </span>
+                </label>
+              )}
+              {onToggleOutOfService && (outOfServiceCount > 0 || showOutOfService) && (
+                <label className="flex cursor-pointer items-center gap-1.5 rounded-chip border border-line bg-canvas px-2 py-1 text-[11px] font-medium text-muted">
+                  <input
+                    type="checkbox"
+                    checked={showOutOfService}
+                    onChange={(e) => onToggleOutOfService(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-line accent-brand"
+                  />
+                  <span className="whitespace-nowrap">
+                    Out of service
+                    {outOfServiceCount > 0 ? ` (${outOfServiceCount})` : ""}
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
 
           {/* Scrollable Bus List / States */}
           <div
@@ -203,7 +272,7 @@ export function NearbyBusesSheet({
                   Unable to reach live transit feed
                 </p>
                 <p className="mt-1 text-[12px] text-muted">
-                  Check your connection and try loading TGSRTC buses again.
+                  {feedErrorReason || "Check your connection and try loading TGSRTC buses again."}
                 </p>
                 {onRetry && (
                   <button
@@ -225,6 +294,24 @@ export function NearbyBusesSheet({
                   Try widening your search radius or checking scheduled departures.
                 </p>
                 <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                  {onToggleUnverified && !showUnverified && unverifiedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleUnverified(true)}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-card border border-line bg-surface px-3.5 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
+                    >
+                      <span>Show unverified buses ({unverifiedCount})</span>
+                    </button>
+                  )}
+                  {onToggleOutOfService && !showOutOfService && outOfServiceCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleOutOfService(true)}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-card border border-line bg-surface px-3.5 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
+                    >
+                      <span>Show out of service ({outOfServiceCount})</span>
+                    </button>
+                  )}
                   {onExpandArea && (
                     <button
                       type="button"
@@ -232,7 +319,7 @@ export function NearbyBusesSheet({
                       className="inline-flex min-h-[44px] items-center gap-1.5 rounded-card border border-line bg-surface px-3.5 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
                     >
                       <Expand className="h-4 w-4 text-brand" />
-                      <span>Widen Search (18 km)</span>
+                      <span>Widen Search (60 km)</span>
                     </button>
                   )}
                   {activeFilter !== "pushpak" && isNightServiceIST && (

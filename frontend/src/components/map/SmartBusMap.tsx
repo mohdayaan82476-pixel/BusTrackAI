@@ -105,8 +105,14 @@ function haversineMeters(a: LatLng, b: LatLng): number {
 }
 
 function getRouteBadgeLabel(bus: BusTelemetry): string {
-  const clean = (bus.routeNumber || bus.routeName || bus.id || "BUS").trim();
-  return clean.length > 7 ? clean.slice(0, 7) : clean;
+  const clean = (
+    bus.routeNumber ||
+    bus.vehiclePlate ||
+    bus.routeName ||
+    bus.id ||
+    "BUS"
+  ).trim();
+  return clean.length > 10 ? clean.slice(0, 10) : clean;
 }
 
 function createPinDomElements(
@@ -743,7 +749,7 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
         content: root,
         zIndex: 10,
       });
-      marker.addListener("click", () => {
+      marker.addEventListener("gmp-click", () => {
         const latest = store.get(bus.id)?.bus ?? bus;
         onSelectBusRef.current?.(latest);
       });
@@ -878,6 +884,7 @@ function FallbackHyderabadMap({
   onRecenter,
 }: SmartBusMapProps) {
   const { theme } = useTransit();
+  const { keyRejected } = useMapsConfig();
   const isDark = theme === "dark";
   const [bannerDismissed, setBannerDismissed] = useState(false);
 
@@ -1016,8 +1023,16 @@ function FallbackHyderabadMap({
           <div className="flex items-center gap-2">
             <AlertCircle className="h-3.5 w-3.5 shrink-0 text-delay" />
             <span>
-              Set <code className="text-ink">NEXT_PUBLIC_GOOGLE_MAPS_API_KEY</code>{" "}
-              for live Google Maps tiles.
+              {keyRejected ? (
+                "Google Maps rejected the configured API key. Showing fallback corridor grid."
+              ) : (
+                <>
+                  Set <code className="text-ink">VITE_GOOGLE_MAPS_API_KEY</code>{" "}
+                  or{" "}
+                  <code className="text-ink">NEXT_PUBLIC_GOOGLE_MAPS_API_KEY</code>{" "}
+                  for live Google Maps tiles.
+                </>
+              )}
             </span>
           </div>
           <button
@@ -1103,6 +1118,7 @@ export const SmartBusMap = memo(function SmartBusMap(props: SmartBusMapProps) {
         colorScheme={isDark ? ColorScheme.DARK : ColorScheme.LIGHT}
         defaultCenter={safeCenter}
         defaultZoom={safeZoom}
+        internalUsageAttributionIds={["gmp_mcp_codeassist_v1_aistudio"]}
         disableDefaultUI={true}
         gestureHandling={interactive ? "greedy" : "none"}
         scrollwheel={interactive}

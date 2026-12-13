@@ -12,8 +12,8 @@ export const HYDERABAD_BOUNDS = {
 } as const;
 
 export const HYDERABAD_CENTER = {
-  lat: 17.4375,
-  lng: 78.4483,
+  lat: 17.385,
+  lng: 78.4867,
 } as const;
 
 const IST_OFFSET_SECONDS = 5 * 3600 + 30 * 60; // UTC+05:30

@@ -53,12 +53,12 @@ import { VoiceAssistantOverlay } from "@/components/voice/VoiceAssistantOverlay"
 export default function HomePage() {
   const {
     buses,
-    pushpakBuses,
     activeFilter,
     setActiveFilter,
     isNightServiceIST,
     loadingLiveFeed,
     feedError,
+    feedErrorReason,
     retryLiveFeed,
     selectedBusId,
     setSelectedBusId,
@@ -69,6 +69,12 @@ export default function HomePage() {
     resortBusList,
     setVoiceOpen,
     refreshNearbyAt,
+    showOutOfService,
+    setShowOutOfService,
+    showUnverified,
+    setShowUnverified,
+    pipelineCounts,
+    isUpdatingFeed,
   } = useTransit();
 
   const busesRef = useRef(buses);
@@ -263,9 +269,9 @@ export default function HomePage() {
   };
 
   const handleExpandSearchArea = async () => {
-    await refreshNearbyAt(HYDERABAD_CENTER.lat, HYDERABAD_CENTER.lng, 18);
+    await refreshNearbyAt(HYDERABAD_CENTER.lat, HYDERABAD_CENTER.lng, 60);
     setMapCenter(HYDERABAD_CENTER);
-    setMapZoom(11.4);
+    setMapZoom(11.0);
     setRecenterNonce((n) => n + 1);
   };
 
@@ -280,35 +286,95 @@ export default function HomePage() {
     setSearchFocused(false);
   };
 
-  const pushpakPool = useMemo(() => {
-    const map = new Map<string, BusTelemetry>();
-    for (const b of pushpakBuses) map.set(b.id, b);
-    for (const b of buses) {
-      if (classifyTransitCategory(b) === "pushpak" && !map.has(b.id)) {
-        map.set(b.id, b);
+  const isBusOutOfService = useCallback(
+    (b: BusTelemetry) =>
+      b.verificationCategory === "out_of_service" ||
+      Boolean(b.isOutOfService || b.serviceStatus === "not_in_service"),
+    []
+  );
+
+  const isBusUnverifiedOrParked = useCallback(
+    (b: BusTelemetry) =>
+      b.verificationCategory === "unverified" ||
+      b.verificationCategory === "parked" ||
+      Boolean(b.isParked || b.serviceStatus === "parked"),
+    []
+  );
+
+  const isBusScheduledOrMoving = useCallback(
+    (b: BusTelemetry) => {
+      if (b.verificationCategory) {
+        return (
+          b.verificationCategory === "scheduled_in_service" ||
+          b.verificationCategory === "moving_gps_only"
+        );
       }
+      return !isBusOutOfService(b) && !isBusUnverifiedOrParked(b);
+    },
+    [isBusOutOfService, isBusUnverifiedOrParked]
+  );
+
+  const outOfServiceCount = useMemo(() => {
+    if (typeof pipelineCounts?.outOfService === "number") {
+      return pipelineCounts.outOfService;
     }
-    return Array.from(map.values());
-  }, [buses, pushpakBuses]);
+    const ids = new Set<string>();
+    for (const b of buses) {
+      if (isBusOutOfService(b)) ids.add(b.id);
+    }
+    return ids.size;
+  }, [buses, pipelineCounts?.outOfService, isBusOutOfService]);
+
+  const unverifiedCount = useMemo(() => {
+    if (typeof pipelineCounts?.unverified === "number") {
+      return pipelineCounts.unverified;
+    }
+    return buses.filter((b) => b.verificationCategory === "unverified").length;
+  }, [buses, pipelineCounts?.unverified]);
+
+  const visibleBuses = useMemo(
+    () =>
+      buses.filter((b) => {
+        if (isBusOutOfService(b)) return showOutOfService;
+        if (isBusUnverifiedOrParked(b)) return showUnverified;
+        return true;
+      }),
+    [buses, showOutOfService, showUnverified, isBusOutOfService, isBusUnverifiedOrParked]
+  );
+
+  // City / Airport / Intercity tab counts strictly use ONLY Scheduled + Moving
+  const scheduledAndMovingBuses = useMemo(
+    () => buses.filter((b) => isBusScheduledOrMoving(b)),
+    [buses, isBusScheduledOrMoving]
+  );
+
+  const pushpakPool = useMemo(
+    () => visibleBuses.filter((b) => classifyTransitCategory(b) === "pushpak"),
+    [visibleBuses]
+  );
 
   const cityBuses = useMemo(
-    () => buses.filter((b) => classifyTransitCategory(b) === "city"),
-    [buses]
+    () => visibleBuses.filter((b) => classifyTransitCategory(b) === "city"),
+    [visibleBuses]
   );
 
   const intercityBuses = useMemo(
-    () => buses.filter((b) => classifyTransitCategory(b) === "intercity"),
-    [buses]
+    () => visibleBuses.filter((b) => classifyTransitCategory(b) === "intercity"),
+    [visibleBuses]
   );
 
-  const filterCounts = useMemo(
-    () => ({
-      city: cityBuses.length,
-      pushpak: pushpakPool.length,
-      intercity: intercityBuses.length,
-    }),
-    [cityBuses.length, pushpakPool.length, intercityBuses.length]
-  );
+  const filterCounts = useMemo(() => {
+    let city = 0;
+    let pushpak = 0;
+    let intercity = 0;
+    for (const b of scheduledAndMovingBuses) {
+      const cat = classifyTransitCategory(b);
+      if (cat === "pushpak") pushpak++;
+      else if (cat === "intercity") intercity++;
+      else city++;
+    }
+    return { city, pushpak, intercity };
+  }, [scheduledAndMovingBuses]);
 
   const handleSelectFilter = useCallback(
     (nextFilter: ServiceFilterChip) => {
@@ -367,10 +433,25 @@ export default function HomePage() {
     if (detailMode === "scheduled" && scheduledMapBus) return scheduledMapBus;
     return (
       filteredBuses.find((b) => b.id === selectedBusId) ??
+      buses.find((b) => b.id === selectedBusId) ??
       pinnedBus ??
       null
     );
-  }, [detailMode, scheduledMapBus, filteredBuses, selectedBusId, pinnedBus]);
+  }, [detailMode, scheduledMapBus, filteredBuses, buses, selectedBusId, pinnedBus]);
+
+  const [debouncedFilteredCount, setDebouncedFilteredCount] = useState(
+    filteredBuses.length
+  );
+  useEffect(() => {
+    if (debouncedFilteredCount === 0 && filteredBuses.length > 0) {
+      setDebouncedFilteredCount(filteredBuses.length);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDebouncedFilteredCount(filteredBuses.length);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [filteredBuses.length, debouncedFilteredCount]);
 
   const handleRecenterGPS = useCallback(() => {
     if (typeof navigator !== "undefined" && "geolocation" in navigator) {
@@ -485,8 +566,17 @@ export default function HomePage() {
                       {title}
                     </p>
                     <p className="truncate text-[12px] text-muted tabular-nums">
-                      Next: {formatStopName(bus.nextStop)} ·{" "}
-                      {bus.etaMinutes === null ? "—" : `${bus.etaMinutes} min`}
+                      {bus.isOutOfService || bus.serviceStatus === "not_in_service"
+                        ? "Not in service"
+                        : bus.nextStop?.trim()
+                          ? `Next: ${formatStopName(bus.nextStop)} · ${
+                              bus.etaMinutes === null ? "—" : `${bus.etaMinutes} min`
+                            }`
+                          : bus.isParked || bus.serviceStatus === "parked"
+                            ? "Parked / not moving · —"
+                            : bus.etaMinutes === null
+                              ? "Live · —"
+                              : `${bus.etaMinutes} min`}
                     </p>
                   </div>
                 </button>
@@ -659,10 +749,17 @@ export default function HomePage() {
                       )}
 
                       <div className="flex items-center justify-between gap-2 px-0.5 pb-0.5">
-                        <h2 className="truncate text-[13px] font-semibold text-muted tabular-nums">
-                          {filteredBuses.length}{" "}
-                          {filteredBuses.length === 1 ? "bus" : "buses"} nearby
-                        </h2>
+                        <div className="flex min-w-0 items-center gap-2">
+                          <h2 className="truncate text-[13px] font-semibold text-muted tabular-nums">
+                            {debouncedFilteredCount}{" "}
+                            {debouncedFilteredCount === 1 ? "bus" : "buses"} nearby
+                          </h2>
+                          {isUpdatingFeed && (
+                            <span className="inline-flex shrink-0 items-center rounded-pill border border-line bg-subtle px-2 py-0.5 text-[10px] font-medium text-muted">
+                              Updating...
+                            </span>
+                          )}
+                        </div>
                         <button
                           type="button"
                           onClick={resortBusList}
@@ -673,6 +770,44 @@ export default function HomePage() {
                           <span>Refresh</span>
                         </button>
                       </div>
+
+                      {(unverifiedCount > 0 || showUnverified) && (
+                        <label className="flex cursor-pointer items-center justify-between gap-2 rounded-card border border-line bg-canvas px-3 py-1.5 text-[12px] text-muted transition-colors hover:text-ink">
+                          <span className="truncate font-medium">
+                            Show unverified buses
+                            {unverifiedCount > 0 ? (
+                              <span className="ml-1 tabular-nums text-[11px] opacity-80">
+                                ({unverifiedCount})
+                              </span>
+                            ) : null}
+                          </span>
+                          <input
+                            type="checkbox"
+                            checked={showUnverified}
+                            onChange={(e) => setShowUnverified(e.target.checked)}
+                            className="h-3.5 w-3.5 rounded border-line accent-brand"
+                          />
+                        </label>
+                      )}
+
+                      {(outOfServiceCount > 0 || showOutOfService) && (
+                        <label className="flex cursor-pointer items-center justify-between gap-2 rounded-card border border-line bg-canvas px-3 py-1.5 text-[12px] text-muted transition-colors hover:text-ink">
+                          <span className="truncate font-medium">
+                            Show out of service
+                            {outOfServiceCount > 0 ? (
+                              <span className="ml-1 tabular-nums text-[11px] opacity-80">
+                                ({outOfServiceCount})
+                              </span>
+                            ) : null}
+                          </span>
+                          <input
+                            type="checkbox"
+                            checked={showOutOfService}
+                            onChange={(e) => setShowOutOfService(e.target.checked)}
+                            className="h-3.5 w-3.5 rounded border-line accent-brand"
+                          />
+                        </label>
+                      )}
 
                       {loadingLiveFeed && filteredBuses.length === 0 ? (
                         <div className="space-y-2">
@@ -688,7 +823,7 @@ export default function HomePage() {
                             Unable to reach live transit feed
                           </p>
                           <p className="mt-1 text-[12px] text-muted">
-                            Check your connection and retry loading live TGSRTC buses.
+                            {feedErrorReason || "Check your connection and retry loading live TGSRTC buses."}
                           </p>
                           <button
                             type="button"
@@ -702,19 +837,41 @@ export default function HomePage() {
                       ) : filteredBuses.length === 0 && !offlineSearchState ? (
                         <div className="rounded-card border border-line bg-canvas p-5 text-center">
                           <p className="text-[14px] font-semibold text-ink">
-                            No live buses right now
+                            No verified live buses right now
                           </p>
                           <p className="mt-1 text-[12px] text-muted">
-                            Try widening your search radius or checking scheduled departures.
+                            Only verified Scheduled in service and Moving (GPS only) buses are shown by default.
                           </p>
                           <div className="mt-3 flex flex-col gap-2">
+                            {!showUnverified && unverifiedCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowUnverified(true)}
+                                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-card border border-line bg-surface px-3 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
+                              >
+                                <span>
+                                  Show unverified buses ({unverifiedCount})
+                                </span>
+                              </button>
+                            )}
+                            {!showOutOfService && outOfServiceCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowOutOfService(true)}
+                                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-card border border-line bg-surface px-3 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
+                              >
+                                <span>
+                                  Show out of service ({outOfServiceCount})
+                                </span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => void handleExpandSearchArea()}
                               className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-card border border-line bg-surface px-3 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
                             >
                               <Expand className="h-4 w-4 text-brand" />
-                              <span>Widen Search (18 km)</span>
+                              <span>Widen Search (60 km)</span>
                             </button>
                             {activeFilter !== "pushpak" && isNightServiceIST && (
                               <button
@@ -972,6 +1129,7 @@ export default function HomePage() {
               isNightServiceIST={isNightServiceIST}
               loadingLiveFeed={loadingLiveFeed}
               feedError={feedError}
+              feedErrorReason={feedErrorReason}
               onRetry={() => void retryLiveFeed()}
               onExpandArea={() => void handleExpandSearchArea()}
               onViewMorningSchedule={() => void handleViewMorningSchedule()}
@@ -986,6 +1144,13 @@ export default function HomePage() {
                 setRecenterNonce((n) => n + 1);
               }}
               onScrollFreezeChange={setListScrollFrozen}
+              showOutOfService={showOutOfService}
+              onToggleOutOfService={setShowOutOfService}
+              outOfServiceCount={outOfServiceCount}
+              showUnverified={showUnverified}
+              onToggleUnverified={setShowUnverified}
+              unverifiedCount={unverifiedCount}
+              isUpdatingFeed={isUpdatingFeed}
             />
           </div>
         </div>

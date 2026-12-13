@@ -1,9 +1,11 @@
 import {
+  ActiveFilterFunnel,
   AnalyticsOverview,
   BusStopsTimelineResponse,
   BusStopTimelineItem,
   BusTelemetry,
   CrowdReport,
+  PollLogEntry,
   ReportIssueType,
   RetrainResult,
   RouteScheduleResponse,
@@ -17,10 +19,46 @@ import {
   VoiceQueryResponse,
 } from "@/types/transit";
 
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.trim() ||
-  process.env.NEXT_PUBLIC_API_BASE_URL?.trim() ||
-  "";
+export const DEFAULT_HYDERABAD_LAT = 17.385;
+export const DEFAULT_HYDERABAD_LON = 78.4867;
+export const DEFAULT_RADIUS_KM = 40;
+
+function resolveApiBaseUrl(): string {
+  const raw = (
+    process.env.NEXT_PUBLIC_API_URL?.trim() ||
+    process.env.NEXT_PUBLIC_API_BASE_URL?.trim() ||
+    ""
+  ).replace(/\/+$/, "");
+
+  if (!raw) return "";
+
+  // Ignore stale localhost:8000 / 127.0.0.1:8000 Python backend env values so
+  // client requests hit same-origin Next.js /api/v1/* handlers.
+  try {
+    const parsed = new URL(raw);
+    const isLoopback =
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "0.0.0.0";
+    if (isLoopback && parsed.port === "8000") {
+      return "";
+    }
+    if (
+      typeof window !== "undefined" &&
+      isLoopback &&
+      window.location.hostname !== "localhost" &&
+      window.location.hostname !== "127.0.0.1"
+    ) {
+      return "";
+    }
+  } catch {
+    if (!raw.startsWith("/")) return "";
+  }
+
+  return raw;
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 export function normalizeTransitText(text: string): string {
   return text
@@ -55,7 +93,7 @@ function getWsUrl(): string {
 async function fetchWithTimeout(
   url: string,
   init: RequestInit = {},
-  timeoutMs = 4000
+  timeoutMs = 8000
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -70,20 +108,279 @@ async function fetchWithTimeout(
   }
 }
 
+export interface TransitPipelineCounts {
+  rawFeed: number;
+  afterHyderabad: number;
+  scheduledInService: number;
+  movingGpsOnly: number;
+  parked: number;
+  unverified: number;
+  outOfService: number;
+  afterRadius: number;
+  afterServiceType: number;
+  finalResponse: number;
+}
+
 export interface BackendHealth {
   status: string;
   source: "live_tgsrtc" | "simulator";
-  active_buses: number;
+  instance_id?: string;
+  persistence_mode?: "shared_kv_redis" | "single_instance_memory";
+  ping_history_size?: number;
+  feed_fetch_status?: string;
+  http_status?: number | null;
+  trip_updates_http_status?: number | null;
+  response_bytes?: number | null;
+  feed_header_timestamp?: number | null;
+  feed_header_timestamp_iso?: string | null;
+  scheduled_in_service_buses?: number;
+  moving_gps_only_buses?: number;
+  parked_buses?: number;
+  unverified_buses?: number;
+  out_of_service_buses?: number;
+  category_counts?: {
+    scheduledInService: number;
+    movingGpsOnly: number;
+    parked: number;
+    unverified: number;
+    outOfService: number;
+  };
   vehicle_count?: number;
+  raw_vehicle_count?: number;
+  hyderabad_vehicle_count?: number;
+  fleet_median_ping_interval_sec?: number;
   feed_age_seconds?: number | null;
   last_poll_at: string | null;
   last_error?: string | null;
   stale?: boolean;
+  egressBlocked?: boolean;
+  gtfs_static_loaded?: boolean;
+  gtfs_static_status?: "yes" | "no";
+  funnel?: ActiveFilterFunnel | null;
+  poll_logs?: PollLogEntry[];
+}
+
+const VALID_SEVERITIES = new Set(["on_time", "minor_delay", "heavy_delay"]);
+const VALID_OCCUPANCIES = new Set(["Low", "Moderate", "Crowded"]);
+
+/**
+ * Validates raw JSON items against the BusTelemetry contract.
+ * Logs exact field/type mismatches to console.error and normalizes recoverable
+ * mismatches so valid vehicles still render instead of failing silently.
+ */
+export function validateBusTelemetryArray(raw: unknown): {
+  buses: BusTelemetry[];
+  mismatchCount: number;
+  mismatches: string[];
+} {
+  if (!Array.isArray(raw)) {
+    const msg = `Expected array for BusTelemetry[], received ${typeof raw}`;
+    console.error("[SmartBus] BusTelemetry schema mismatch:", msg);
+    return { buses: [], mismatchCount: 1, mismatches: [msg] };
+  }
+
+  const buses: BusTelemetry[] = [];
+  const mismatches: string[] = [];
+
+  for (let idx = 0; idx < raw.length; idx++) {
+    const entry = raw[idx];
+    if (!entry || typeof entry !== "object") {
+      mismatches.push(`item[${idx}]: expected object, got ${typeof entry}`);
+      continue;
+    }
+
+    const obj = entry as Record<string, unknown>;
+    const itemIssues: string[] = [];
+
+    const id = typeof obj.id === "string" ? obj.id.trim() : "";
+    if (!id) itemIssues.push(`id expected non-empty string, got ${typeof obj.id}`);
+
+    const lat = typeof obj.lat === "number" ? obj.lat : Number(obj.lat);
+    const lng = typeof obj.lng === "number" ? obj.lng : Number(obj.lng);
+    if (typeof obj.lat !== "number" || !Number.isFinite(obj.lat)) {
+      itemIssues.push(`lat expected finite number, got ${String(obj.lat)}`);
+    }
+    if (typeof obj.lng !== "number" || !Number.isFinite(obj.lng)) {
+      itemIssues.push(`lng expected finite number, got ${String(obj.lng)}`);
+    }
+
+    const stringFields = [
+      "routeNumber",
+      "routeName",
+      "origin",
+      "destination",
+      "corridor",
+      "statusLabel",
+      "nextStop",
+      "vehiclePlate",
+      "updatedAt",
+    ] as const;
+    for (const field of stringFields) {
+      if (typeof obj[field] !== "string") {
+        itemIssues.push(`${field} expected string, got ${typeof obj[field]}`);
+      }
+    }
+
+    const numberFields = [
+      "bearing",
+      "speedKmh",
+      "distanceKm",
+      "delayMinutes",
+      "pathProgress",
+    ] as const;
+    for (const field of numberFields) {
+      if (typeof obj[field] !== "number" || !Number.isFinite(obj[field])) {
+        itemIssues.push(`${field} expected finite number, got ${String(obj[field])}`);
+      }
+    }
+
+    if (
+      obj.etaMinutes !== null &&
+      (typeof obj.etaMinutes !== "number" || !Number.isFinite(obj.etaMinutes))
+    ) {
+      itemIssues.push(
+        `etaMinutes expected number | null, got ${String(obj.etaMinutes)}`
+      );
+    }
+
+    if (typeof obj.severity !== "string" || !VALID_SEVERITIES.has(obj.severity)) {
+      itemIssues.push(`severity unexpected value ${String(obj.severity)}`);
+    }
+
+    if (typeof obj.occupancy !== "string" || !VALID_OCCUPANCIES.has(obj.occupancy)) {
+      itemIssues.push(`occupancy unexpected value ${String(obj.occupancy)}`);
+    }
+
+    if (!Array.isArray(obj.routePath)) {
+      itemIssues.push(`routePath expected array, got ${typeof obj.routePath}`);
+    }
+    if (!Array.isArray(obj.stops)) {
+      itemIssues.push(`stops expected array, got ${typeof obj.stops}`);
+    }
+
+    if (itemIssues.length > 0) {
+      mismatches.push(
+        `item[${idx}] (id=${id || "unknown"}): ${itemIssues.join("; ")}`
+      );
+    }
+
+    if (!id || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+      continue;
+    }
+
+    const vehiclePlate =
+      typeof obj.vehiclePlate === "string" && obj.vehiclePlate.trim()
+        ? obj.vehiclePlate.trim()
+        : id;
+    const routeNumber =
+      typeof obj.routeNumber === "string" && obj.routeNumber.trim()
+        ? obj.routeNumber.trim()
+        : vehiclePlate;
+    const etaMinutes =
+      obj.etaMinutes === null
+        ? null
+        : typeof obj.etaMinutes === "number" && Number.isFinite(obj.etaMinutes)
+          ? obj.etaMinutes
+          : null;
+
+    buses.push({
+      ...(obj as unknown as BusTelemetry),
+      id,
+      lat,
+      lng,
+      routeNumber,
+      routeName:
+        typeof obj.routeName === "string" && obj.routeName.trim()
+          ? obj.routeName
+          : `Bus ${routeNumber}`,
+      origin: typeof obj.origin === "string" ? obj.origin : "Hyderabad",
+      destination:
+        typeof obj.destination === "string" ? obj.destination : "Hyderabad",
+      corridor: typeof obj.corridor === "string" ? obj.corridor : "TGSRTC Live",
+      bearing:
+        typeof obj.bearing === "number" && Number.isFinite(obj.bearing)
+          ? obj.bearing
+          : 0,
+      speedKmh:
+        typeof obj.speedKmh === "number" && Number.isFinite(obj.speedKmh)
+          ? obj.speedKmh
+          : 0,
+      distanceKm:
+        typeof obj.distanceKm === "number" && Number.isFinite(obj.distanceKm)
+          ? obj.distanceKm
+          : 0,
+      etaMinutes,
+      delayMinutes:
+        typeof obj.delayMinutes === "number" && Number.isFinite(obj.delayMinutes)
+          ? obj.delayMinutes
+          : 0,
+      statusLabel:
+        typeof obj.statusLabel === "string" ? obj.statusLabel : "On Time",
+      severity: VALID_SEVERITIES.has(String(obj.severity))
+        ? (obj.severity as BusTelemetry["severity"])
+        : "on_time",
+      nextStop: typeof obj.nextStop === "string" ? obj.nextStop : "",
+      occupancy: VALID_OCCUPANCIES.has(String(obj.occupancy))
+        ? (obj.occupancy as BusTelemetry["occupancy"])
+        : "Moderate",
+      vehiclePlate,
+      routePath: Array.isArray(obj.routePath)
+        ? (obj.routePath as BusTelemetry["routePath"])
+        : [],
+      stops: Array.isArray(obj.stops) ? (obj.stops as BusTelemetry["stops"]) : [],
+      pathProgress:
+        typeof obj.pathProgress === "number" && Number.isFinite(obj.pathProgress)
+          ? obj.pathProgress
+          : 0,
+      updatedAt:
+        typeof obj.updatedAt === "string"
+          ? obj.updatedAt
+          : new Date().toISOString(),
+    });
+  }
+
+  if (mismatches.length > 0) {
+    console.error(
+      `[SmartBus] BusTelemetry schema mismatch (${mismatches.length} issue(s)):`,
+      mismatches.slice(0, 10)
+    );
+  }
+
+  return { buses, mismatchCount: mismatches.length, mismatches };
+}
+
+function parsePipelineCountsHeader(
+  rawHeader: string | null
+): TransitPipelineCounts | null {
+  if (!rawHeader) return null;
+  try {
+    const parsed = JSON.parse(rawHeader) as Partial<TransitPipelineCounts>;
+    if (
+      typeof parsed.rawFeed === "number" &&
+      typeof parsed.finalResponse === "number"
+    ) {
+      return {
+        rawFeed: parsed.rawFeed,
+        afterHyderabad: parsed.afterHyderabad ?? 0,
+        scheduledInService: parsed.scheduledInService ?? 0,
+        movingGpsOnly: parsed.movingGpsOnly ?? 0,
+        parked: parsed.parked ?? 0,
+        unverified: parsed.unverified ?? 0,
+        outOfService: parsed.outOfService ?? 0,
+        afterRadius: parsed.afterRadius ?? 0,
+        afterServiceType: parsed.afterServiceType ?? 0,
+        finalResponse: parsed.finalResponse,
+      };
+    }
+  } catch {
+    // Ignore malformed header
+  }
+  return null;
 }
 
 export async function fetchHealth(): Promise<BackendHealth | null> {
   try {
-    const res = await fetchWithTimeout(`${API_BASE_URL}/api/v1/health`, {}, 8000);
+    const res = await fetchWithTimeout(`${API_BASE_URL}/api/v1/health`, {}, 10000);
     if (res.ok) return (await res.json()) as BackendHealth;
   } catch {
     // Backend offline
@@ -92,39 +389,133 @@ export async function fetchHealth(): Promise<BackendHealth | null> {
 }
 
 export async function fetchNearbyBuses(
-  lat = 17.4375,
-  lon = 78.4483,
-  radiusKm = 8,
-  serviceType?: ServiceType
-): Promise<{ buses: BusTelemetry[]; fromBackend: boolean; stale?: boolean }> {
+  lat = DEFAULT_HYDERABAD_LAT,
+  lon = DEFAULT_HYDERABAD_LON,
+  radiusKm = DEFAULT_RADIUS_KM,
+  serviceType?: ServiceType,
+  includeOutOfService = false,
+  includeUnverified = false
+): Promise<{
+  buses: BusTelemetry[];
+  fromBackend: boolean;
+  stale?: boolean;
+  errorReason?: string | null;
+  httpStatus?: number | null;
+  pipelineCounts?: TransitPipelineCounts | null;
+}> {
+  const safeLat =
+    typeof lat === "number" && Number.isFinite(lat) && (lat !== 0 || lon !== 0)
+      ? lat
+      : DEFAULT_HYDERABAD_LAT;
+  const safeLon =
+    typeof lon === "number" && Number.isFinite(lon) && (lat !== 0 || lon !== 0)
+      ? lon
+      : DEFAULT_HYDERABAD_LON;
+  const safeRadiusKm =
+    typeof radiusKm === "number" && Number.isFinite(radiusKm) && radiusKm > 0
+      ? radiusKm
+      : DEFAULT_RADIUS_KM;
+
   try {
     const params = new URLSearchParams({
-      lat: String(lat),
-      lon: String(lon),
-      radius_km: String(radiusKm),
+      lat: String(safeLat),
+      lon: String(safeLon),
+      radius_km: String(safeRadiusKm),
     });
     if (serviceType) {
       params.set("service_type", serviceType);
     }
+    if (includeOutOfService) {
+      params.set("include_out_of_service", "true");
+    }
+    if (includeUnverified) {
+      params.set("include_unverified", "true");
+    }
     const res = await fetchWithTimeout(
       `${API_BASE_URL}/api/v1/buses/nearby?${params.toString()}`,
       {},
-      12000
+      20000
     );
+    const pipelineCounts = parsePipelineCountsHeader(
+      res.headers.get("X-Transit-Pipeline-Counts")
+    );
+
     if (res.ok) {
-      const data = (await res.json()) as BusTelemetry[];
-      if (Array.isArray(data)) {
+      let data: unknown;
+      try {
+        data = await res.json();
+      } catch (parseErr: unknown) {
+        const reason =
+          parseErr instanceof Error ? `Parse error: ${parseErr.message}` : "Parse error";
+        console.error("[SmartBus] /api/v1/buses/nearby JSON parse failed:", parseErr);
         return {
-          buses: data,
-          fromBackend: true,
-          stale: res.headers.get("X-Transit-Stale") === "true",
+          buses: [],
+          fromBackend: false,
+          errorReason: reason,
+          httpStatus: res.status,
+          pipelineCounts,
         };
       }
+      if (Array.isArray(data)) {
+        const validated = validateBusTelemetryArray(data);
+        return {
+          buses: validated.buses,
+          fromBackend: true,
+          stale: res.headers.get("X-Transit-Stale") === "true",
+          errorReason: null,
+          httpStatus: res.status,
+          pipelineCounts,
+        };
+      }
+      console.error(
+        "[SmartBus] /api/v1/buses/nearby returned non-array payload:",
+        data
+      );
+      return {
+        buses: [],
+        fromBackend: false,
+        errorReason: "Parse error: expected bus array",
+        httpStatus: res.status,
+        pipelineCounts,
+      };
     }
-  } catch {
-    // Strict real-time mode: return empty verified fleet rather than fake buses
+
+    let detail: string | null = null;
+    try {
+      const errBody = (await res.json()) as { detail?: string; error?: string };
+      detail = errBody?.detail?.trim() || errBody?.error?.trim() || null;
+    } catch {
+      // Non-JSON error body
+    }
+    const reason = detail || `Feed returned ${res.status}`;
+    console.error("[SmartBus] /api/v1/buses/nearby HTTP error:", res.status, reason);
+    return {
+      buses: [],
+      fromBackend: false,
+      errorReason: reason,
+      httpStatus: res.status,
+      pipelineCounts,
+    };
+  } catch (err: unknown) {
+    const isAbort =
+      err instanceof Error &&
+      (err.name === "AbortError" || err.message.toLowerCase().includes("aborted"));
+    const errorReason = isAbort
+      ? "Timed out after 20s"
+      : err instanceof SyntaxError
+        ? `Parse error: ${err.message}`
+        : err instanceof Error && err.message
+          ? err.message
+          : "Network error";
+    console.error("[SmartBus] /api/v1/buses/nearby fetch failed:", err);
+    return {
+      buses: [],
+      fromBackend: false,
+      errorReason,
+      httpStatus: null,
+      pipelineCounts: null,
+    };
   }
-  return { buses: [], fromBackend: false };
 }
 
 export async function fetchBusDetails(
@@ -153,7 +544,7 @@ export async function fetchBusDetailsWithOutcome(busId: string): Promise<
     const res = await fetchWithTimeout(
       `${API_BASE_URL}/api/v1/buses/${encodeURIComponent(busId)}`,
       {},
-      5000
+      8000
     );
     if (res.ok) {
       const bus = (await res.json()) as BusTelemetry;
@@ -169,8 +560,8 @@ export async function fetchBusDetailsWithOutcome(busId: string): Promise<
 }
 
 export async function fetchNearbyStops(
-  lat = 17.4375,
-  lon = 78.4483,
+  lat = DEFAULT_HYDERABAD_LAT,
+  lon = DEFAULT_HYDERABAD_LON,
   radiusM = 500,
   limit = 6
 ): Promise<StopSuggestion[]> {
@@ -542,18 +933,19 @@ export async function fetchBusStopsTimeline(
     };
   }
 
-  const stops =
-    fallbackBus.stops.length > 0
-      ? fallbackBus.stops
-      : [
-          {
-            id: `${fallbackBus.id}-next`,
-            name: fallbackBus.nextStop,
-            lat: fallbackBus.lat,
-            lng: fallbackBus.lng,
-            etaMinutes: fallbackBus.etaMinutes ?? undefined,
-          },
-        ];
+  const stops = fallbackBus.stops;
+  if (stops.length === 0) {
+    return {
+      busId: fallbackBus.id,
+      routeNumber: fallbackBus.routeNumber,
+      routeName: fallbackBus.routeName,
+      source: "synthesized",
+      currentStopIndex: 0,
+      progressRatio: 0,
+      mlPredictedDelayMins: fallbackBus.mlPredictedDelayMins ?? fallbackBus.delayMinutes,
+      stops: [],
+    };
+  }
 
   const distances = stops.map((s) =>
     approxKm(fallbackBus.lat, fallbackBus.lng, s.lat, s.lng)
@@ -562,20 +954,24 @@ export async function fetchBusStopsTimeline(
     (best, d, i) => (d < distances[best] ? i : best),
     0
   );
-  const hasRealSpeed = fallbackBus.speedKmh >= 2;
+  const isOutOfService =
+    Boolean(fallbackBus.isOutOfService) ||
+    fallbackBus.serviceStatus === "not_in_service";
+  const isParked =
+    Boolean(fallbackBus.isParked) || fallbackBus.serviceStatus === "parked";
+  const hasRealSpeed = !isOutOfService && !isParked && fallbackBus.speedKmh >= 2;
 
   const items: BusStopTimelineItem[] = stops.map((s, idx) => {
     const dist = idx < currentIdx ? 0 : Number(distances[idx].toFixed(2));
-    const eta: number | null =
-      idx < currentIdx
+    const eta: number | null = !hasRealSpeed
+      ? null
+      : idx < currentIdx
         ? 0
         : typeof s.etaMinutes === "number"
           ? s.etaMinutes
           : dist <= 0.08
             ? 0
-            : hasRealSpeed
-              ? Math.max(1, Math.round(((dist * 1.22) / fallbackBus.speedKmh) * 60))
-              : null;
+            : Math.max(1, Math.round(((dist * 1.22) / fallbackBus.speedKmh) * 60));
     return {
       id: s.id,
       name: s.name,
@@ -594,9 +990,15 @@ export async function fetchBusStopsTimeline(
     routeNumber: fallbackBus.routeNumber,
     routeName: fallbackBus.routeName,
     source: "synthesized",
+    status: isOutOfService ? "not_in_service" : isParked ? "parked" : "live",
+    serviceStatus: fallbackBus.serviceStatus,
+    tripMatchMethod: fallbackBus.tripMatchMethod,
+    isParked,
+    isOutOfService,
     currentStopIndex: currentIdx,
     progressRatio: currentIdx,
-    mlPredictedDelayMins: fallbackBus.mlPredictedDelayMins ?? fallbackBus.delayMinutes,
+    mlPredictedDelayMins: isOutOfService ? 0 : (fallbackBus.actualDelayMins ?? 0),
+    actualDelayMins: isOutOfService ? null : (fallbackBus.actualDelayMins ?? null),
     stops: items,
   };
 }

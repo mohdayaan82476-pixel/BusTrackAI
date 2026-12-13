@@ -20,12 +20,23 @@ import {
   VoiceLanguage,
 } from "@/types/transit";
 import {
+  DEFAULT_HYDERABAD_LAT,
+  DEFAULT_HYDERABAD_LON,
+  DEFAULT_RADIUS_KM,
   fetchBusDetailsWithOutcome,
   fetchCrowdReports,
   fetchNearbyBuses,
   submitCrowdReport,
   subscribeLiveBuses,
+  type TransitPipelineCounts,
 } from "@/lib/api";
+
+import {
+  applyBusHysteresis,
+  type HysteresisEntry,
+  shouldAcceptClientDrop,
+} from "@/lib/snapshotStability";
+import { classifyTransitCategory } from "@/lib/formatTransit";
 
 const WATCHED_BUSES_STORAGE_KEY = "smartbus_watched_buses_v1";
 const THEME_STORAGE_KEY = "smartbus_theme_v1";
@@ -51,7 +62,18 @@ interface TransitContextValue {
   isNightServiceIST: boolean;
   dataSource: "live_tgsrtc" | "simulator" | "offline";
   loadingLiveFeed: boolean;
+  isUpdatingFeed: boolean;
   feedError: boolean;
+  feedErrorReason: string | null;
+  pipelineCounts: TransitPipelineCounts | null;
+  fleetMedianPingIntervalSec: number;
+  showOutOfService: boolean;
+  setShowOutOfService: (show: boolean) => void;
+  showUnverified: boolean;
+  setShowUnverified: (show: boolean) => void;
+  lastFetchStatus: string;
+  lastClientError: string | null;
+  lastFetchAt: string | null;
   retryLiveFeed: () => Promise<void>;
   selectedBusId: string | null;
   setSelectedBusId: (id: string | null) => void;
@@ -102,11 +124,9 @@ function compareNullableEta(a: number | null, b: number | null): number {
 }
 
 function sanitizeIncomingFleet(list: BusTelemetry[]): BusTelemetry[] {
-  const fresh = list.filter(
-    (b) => typeof b.gpsAgeSeconds !== "number" || b.gpsAgeSeconds <= 300
-  );
   const byVehicle = new Map<string, BusTelemetry>();
-  for (const bus of fresh) {
+  for (const bus of list) {
+    if (!Number.isFinite(bus.lat) || !Number.isFinite(bus.lng)) continue;
     const key = bus.id.trim();
     if (!key) continue;
     const prev = byVehicle.get(key);
@@ -141,7 +161,19 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
     "live_tgsrtc" | "simulator" | "offline"
   >("live_tgsrtc");
   const [loadingLiveFeed, setLoadingLiveFeed] = useState(true);
+  const [isUpdatingFeed, setIsUpdatingFeed] = useState(false);
   const [feedError, setFeedError] = useState(false);
+  const [feedErrorReason, setFeedErrorReason] = useState<string | null>(null);
+  const [pipelineCounts, setPipelineCounts] =
+    useState<TransitPipelineCounts | null>(null);
+  const [fleetMedianPingIntervalSec, setFleetMedianPingIntervalSec] =
+    useState<number>(150);
+  const [showOutOfService, setShowOutOfService] = useState<boolean>(false);
+  const [showUnverified, setShowUnverifiedState] = useState<boolean>(false);
+  const showUnverifiedRef = useRef<boolean>(false);
+  const [lastFetchStatus, setLastFetchStatus] = useState<string>("Loading...");
+  const [lastClientError, setLastClientError] = useState<string | null>(null);
+  const [lastFetchAt, setLastFetchAt] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
 
   // Stable selection strictly keyed by vehicleId (never auto-selected by polls)
@@ -150,8 +182,10 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
   const [pinnedBus, setPinnedBus] = useState<BusTelemetry | null>(null);
   const pinnedBusRef = useRef<BusTelemetry | null>(null);
 
-  // Keyed Map<vehicleId, BusTelemetry> + stable list order + missing-signal timer
+  // Keyed Map<vehicleId, BusTelemetry> + hysteresis Map + 2-poll drop confirmation guard
   const busesMapRef = useRef<Map<string, BusTelemetry>>(new Map());
+  const hysteresisMapRef = useRef<Map<string, HysteresisEntry>>(new Map());
+  const pendingDropConfirmedRef = useRef<boolean>(false);
   const orderedIdsRef = useRef<string[]>([]);
   const listFrozenRef = useRef<boolean>(false);
   const selectedMissingSinceRef = useRef<{
@@ -181,25 +215,57 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   /**
-   * Merge incoming feed updates into busesMapRef keyed by vehicleId.
-   * Never re-orders the list while a bus is selected or the user is scrolling/dragging.
-   * Retains a missing selected bus in signal-lost state for 2 mins before firing toast.
+   * Merge incoming feed updates into a Map keyed by vehicleId with:
+   * - Client-side < 50% drop guard (requires 2 consecutive low-count polls)
+   * - 3-consecutive-missed-poll hysteresis so buses never vanish on a single poll
+   * - Frozen list order while a bus is selected or the user is scrolling/dragging
    */
   const mergeFleetUpdates = useCallback(
-    (incomingRaw: BusTelemetry[], forceResort = false): BusTelemetry[] => {
+    (
+      incomingRaw: BusTelemetry[],
+      forceResort = false,
+      bypassDropGuard = false
+    ): BusTelemetry[] => {
       const cleaned = sanitizeIncomingFleet(incomingRaw);
       const nowMs = Date.now();
-      const incomingIds = new Set(cleaned.map((b) => b.id));
-      const nextMap = new Map<string, BusTelemetry>();
+      const prevCount = busesMapRef.current.size;
 
-      for (const bus of cleaned) {
+      // Guard against sudden < 50% drops unless confirmed by 2 consecutive polls
+      if (!bypassDropGuard) {
+        const dropCheck = shouldAcceptClientDrop({
+          previousCount: prevCount,
+          incomingCount: cleaned.length,
+          pendingLowCountConfirmed: pendingDropConfirmedRef.current,
+        });
+        pendingDropConfirmedRef.current = dropCheck.nextPendingLowCount;
+
+        if (!dropCheck.accept && prevCount > 0) {
+          return orderedIdsRef.current
+            .map((id) => busesMapRef.current.get(id))
+            .filter((b): b is BusTelemetry => Boolean(b));
+        }
+      } else {
+        pendingDropConfirmedRef.current = false;
+        hysteresisMapRef.current = new Map();
+      }
+
+      const hyst = applyBusHysteresis({
+        previous: hysteresisMapRef.current,
+        incoming: cleaned,
+        maxMissedPolls: 3,
+        nowUnix: Math.floor(nowMs / 1000),
+      });
+      hysteresisMapRef.current = hyst.nextMap;
+
+      const nextMap = new Map<string, BusTelemetry>();
+      const incomingIds = new Set(cleaned.map((b) => b.id));
+      for (const bus of hyst.buses) {
         nextMap.set(bus.id, bus);
       }
 
       const activeSelectedId = selectedBusIdRef.current;
       const pinned = pinnedBusRef.current;
 
-      // Keep pinnedBus if not yet in cleaned nearby list
       if (pinned) {
         const freshPin = nextMap.get(pinned.id);
         if (freshPin) {
@@ -210,9 +276,10 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // Preserve selected bus up to 2 minutes if missing from poll (never switch away silently)
+      // Preserve selected bus in signal-lost state for SIGNAL_HOLD_WINDOW_MS even past 3 missed polls
       if (activeSelectedId && !incomingIds.has(activeSelectedId)) {
         const prevSelected =
+          nextMap.get(activeSelectedId) ??
           busesMapRef.current.get(activeSelectedId) ??
           (pinned?.id === activeSelectedId ? pinned : undefined);
         if (prevSelected) {
@@ -223,14 +290,21 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
           const alreadyToasted =
             tracker && tracker.busId === activeSelectedId ? tracker.toasted : false;
           const lostAgeSec = Math.max(
-            prevSelected.gpsAgeSeconds ?? 40,
-            Math.round(missingElapsedMs / 1000) + 40
+            prevSelected.gpsAgeSeconds ?? 0,
+            Math.round(missingElapsedMs / 1000)
           );
-          const updatedSelected: BusTelemetry = {
-            ...prevSelected,
-            gpsAgeSeconds: lostAgeSec,
-            lifecycleState: "signal_lost",
-          };
+          const thresholdSec = prevSelected.liveThresholdSec ?? 300;
+          const updatedSelected: BusTelemetry =
+            prevSelected.isOutOfService || prevSelected.serviceStatus === "not_in_service"
+              ? { ...prevSelected, gpsAgeSeconds: lostAgeSec }
+              : {
+                  ...prevSelected,
+                  gpsAgeSeconds: lostAgeSec,
+                  lifecycleState:
+                    lostAgeSec >= thresholdSec ? "signal_lost" : prevSelected.lifecycleState,
+                  serviceStatus:
+                    lostAgeSec >= thresholdSec ? "signal_lost" : prevSelected.serviceStatus,
+                };
           nextMap.set(activeSelectedId, updatedSelected);
 
           if (missingElapsedMs >= SIGNAL_HOLD_WINDOW_MS && !alreadyToasted) {
@@ -283,9 +357,14 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       }
 
       orderedIdsRef.current = resultOrder;
-      return resultOrder
+      const ordered = resultOrder
         .map((id) => nextMap.get(id))
         .filter((b): b is BusTelemetry => Boolean(b));
+
+      setPushpakBuses(
+        ordered.filter((b) => classifyTransitCategory(b) === "pushpak")
+      );
+      return ordered;
     },
     []
   );
@@ -330,33 +409,76 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     void (async () => {
       try {
-        const [{ buses: fetched, fromBackend }, pushpakRes, fetchedReports] =
-          await Promise.all([
-            fetchNearbyBuses(),
-            fetchNearbyBuses(17.4375, 78.4483, 8, "pushpak"),
-            fetchCrowdReports(),
-          ]);
+        const [nearbyRes, fetchedReports] = await Promise.all([
+          fetchNearbyBuses(
+            DEFAULT_HYDERABAD_LAT,
+            DEFAULT_HYDERABAD_LON,
+            DEFAULT_RADIUS_KM,
+            undefined,
+            true,
+            showUnverifiedRef.current
+          ),
+          fetchCrowdReports(),
+        ]);
         if (!active) return;
-        if (fromBackend) {
-          const merged = mergeFleetUpdates(fetched, true);
+        setLastFetchAt(new Date().toISOString());
+        if (nearbyRes.pipelineCounts) {
+          setPipelineCounts(nearbyRes.pipelineCounts);
+        }
+        if (nearbyRes.fromBackend) {
+          const merged = mergeFleetUpdates(nearbyRes.buses, true);
+          const sampleMedian = merged.find(
+            (b) => typeof b.fleetMedianPingIntervalSec === "number"
+          )?.fleetMedianPingIntervalSec;
+          if (typeof sampleMedian === "number") {
+            setFleetMedianPingIntervalSec(sampleMedian);
+          }
           setBuses(merged);
           setDataSource("live_tgsrtc");
           setFeedError(false);
+          setFeedErrorReason(null);
+          setLastClientError(null);
+          setIsUpdatingFeed(Boolean(nearbyRes.stale));
+          setLastFetchStatus(
+            nearbyRes.stale
+              ? `OK (${nearbyRes.httpStatus ?? 200}, stale)`
+              : `OK (${nearbyRes.httpStatus ?? 200})`
+          );
         } else {
-          setBuses(mergeFleetUpdates([], false));
-          setDataSource("offline");
-          setFeedError(true);
-        }
-        if (pushpakRes.fromBackend) {
-          setPushpakBuses(
-            sanitizeIncomingFleet(pushpakRes.buses).sort((a, b) =>
-              compareNullableEta(a.etaMinutes, b.etaMinutes)
-            )
+          const reason =
+            nearbyRes.errorReason ?? "Unable to reach live transit feed";
+          if (busesMapRef.current.size === 0) {
+            setDataSource("offline");
+            setFeedError(true);
+          } else {
+            setIsUpdatingFeed(true);
+          }
+          setFeedErrorReason(reason);
+          setLastClientError(reason);
+          setLastFetchStatus(
+            nearbyRes.httpStatus ? `HTTP ${nearbyRes.httpStatus}` : "Failed"
           );
         }
         if (fetchedReports.length > 0) {
           setReports(fetchedReports);
         }
+      } catch (err: unknown) {
+        if (!active) return;
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : "Unexpected client fetch error";
+        console.error("[SmartBus] Initial hydration failed:", err);
+        if (busesMapRef.current.size === 0) {
+          setDataSource("offline");
+          setFeedError(true);
+        } else {
+          setIsUpdatingFeed(true);
+        }
+        setFeedErrorReason(msg);
+        setLastClientError(msg);
+        setLastFetchStatus("Error");
+        setLastFetchAt(new Date().toISOString());
       } finally {
         if (active) setLoadingLiveFeed(false);
       }
@@ -365,32 +487,6 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       active = false;
     };
   }, [mergeFleetUpdates]);
-
-  // Refresh city-wide Pushpak Airport fleet every 15s
-  useEffect(() => {
-    if (!settings.liveUpdatesEnabled) return;
-    let active = true;
-    const refreshPushpak = async () => {
-      const res = await fetchNearbyBuses(17.4375, 78.4483, 8, "pushpak");
-      if (active && res.fromBackend) {
-        setPushpakBuses(
-          sanitizeIncomingFleet(res.buses).sort((a, b) =>
-            compareNullableEta(a.etaMinutes, b.etaMinutes)
-          )
-        );
-      }
-    };
-    if (activeFilter === "pushpak") {
-      void refreshPushpak();
-    }
-    const timer = setInterval(() => {
-      void refreshPushpak();
-    }, 15000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [activeFilter, settings.liveUpdatesEnabled]);
 
   // WebSocket live stream (merges into keyed Map, never switches selection)
   useEffect(() => {
@@ -405,6 +501,7 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
         setBuses(merged);
         setDataSource(source);
         setFeedError(false);
+        setFeedErrorReason(null);
         setLoadingLiveFeed(false);
       },
       (connected) => {
@@ -448,23 +545,87 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
     };
   }, [pinnedBus?.id, settings.liveUpdatesEnabled]);
 
-  // REST polling fallback if WebSocket is offline
+  // REST polling fallback if WebSocket is offline — preserves previous list with "Updating..." chip during refresh or failures
   useEffect(() => {
     if (!settings.liveUpdatesEnabled || wsConnected) return;
-    const timer = setInterval(() => {
-      void fetchNearbyBuses().then(({ buses: fetched, fromBackend }) => {
-        if (!fromBackend) {
-          setDataSource("offline");
-          setFeedError(true);
+    let cancelled = false;
+
+    const runPoll = async () => {
+      if (busesMapRef.current.size > 0) {
+        setIsUpdatingFeed(true);
+      }
+      try {
+        const res = await fetchNearbyBuses(
+          DEFAULT_HYDERABAD_LAT,
+          DEFAULT_HYDERABAD_LON,
+          DEFAULT_RADIUS_KM,
+          undefined,
+          true,
+          showUnverifiedRef.current
+        );
+        if (cancelled) return;
+        setLastFetchAt(new Date().toISOString());
+        if (res.pipelineCounts) {
+          setPipelineCounts(res.pipelineCounts);
+        }
+        if (!res.fromBackend) {
+          const reason = res.errorReason ?? "Unable to reach live transit feed";
+          if (busesMapRef.current.size === 0) {
+            setDataSource("offline");
+            setFeedError(true);
+          } else {
+            // Keep previous list visible with "Updating..." chip; never flash 0 or 1
+            setIsUpdatingFeed(true);
+          }
+          setFeedErrorReason(reason);
+          setLastClientError(reason);
+          setLastFetchStatus(
+            res.httpStatus ? `HTTP ${res.httpStatus}` : "Failed"
+          );
           return;
         }
-        const merged = mergeFleetUpdates(fetched, false);
+        const merged = mergeFleetUpdates(res.buses, false);
+        const sampleMedian = merged.find(
+          (b) => typeof b.fleetMedianPingIntervalSec === "number"
+        )?.fleetMedianPingIntervalSec;
+        if (typeof sampleMedian === "number") {
+          setFleetMedianPingIntervalSec(sampleMedian);
+        }
         setBuses(merged);
         setDataSource("live_tgsrtc");
         setFeedError(false);
-      });
+        setFeedErrorReason(null);
+        setLastClientError(null);
+        setIsUpdatingFeed(Boolean(res.stale));
+        setLastFetchStatus(
+          res.stale
+            ? `OK (${res.httpStatus ?? 200}, stale)`
+            : `OK (${res.httpStatus ?? 200})`
+        );
+      } catch (err: unknown) {
+        if (cancelled) return;
+        const msg =
+          err instanceof Error && err.message ? err.message : "Polling error";
+        if (busesMapRef.current.size === 0) {
+          setDataSource("offline");
+          setFeedError(true);
+        } else {
+          setIsUpdatingFeed(true);
+        }
+        setFeedErrorReason(msg);
+        setLastClientError(msg);
+        setLastFetchStatus("Error");
+        setLastFetchAt(new Date().toISOString());
+      }
+    };
+
+    const timer = setInterval(() => {
+      void runPoll();
     }, 15000);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [settings.liveUpdatesEnabled, wsConnected, mergeFleetUpdates]);
 
   const toggleFavorite = useCallback((busId: string) => {
@@ -536,7 +697,15 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (notifiedBusIds.length === 0) return;
     for (const bus of buses) {
-      if (bus.lifecycleState === "trip_ended") continue;
+      if (
+        bus.lifecycleState === "trip_ended" ||
+        bus.isOutOfService ||
+        bus.serviceStatus === "not_in_service" ||
+        bus.isParked ||
+        bus.serviceStatus === "parked"
+      ) {
+        continue;
+      }
       const watched =
         notifiedBusIds.includes(bus.id) ||
         notifiedBusIds.includes(bus.routeNumber);
@@ -640,23 +809,74 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refreshNearbyAt = useCallback(
-    async (lat: number, lng: number, radiusKm = 8) => {
-      setLoadingLiveFeed(true);
+    async (
+      lat = DEFAULT_HYDERABAD_LAT,
+      lng = DEFAULT_HYDERABAD_LON,
+      radiusKm = DEFAULT_RADIUS_KM,
+      opts?: { includeUnverified?: boolean; bypassDropGuard?: boolean }
+    ) => {
+      const incUnv = opts?.includeUnverified ?? showUnverifiedRef.current;
+      if (busesMapRef.current.size === 0) {
+        setLoadingLiveFeed(true);
+      } else {
+        setIsUpdatingFeed(true);
+      }
       try {
-        const { buses: fetched, fromBackend } = await fetchNearbyBuses(
-          lat,
-          lng,
-          radiusKm
-        );
-        if (fromBackend) {
-          const merged = mergeFleetUpdates(fetched, true);
+        const res = await fetchNearbyBuses(lat, lng, radiusKm, undefined, true, incUnv);
+        setLastFetchAt(new Date().toISOString());
+        if (res.pipelineCounts) {
+          setPipelineCounts(res.pipelineCounts);
+        }
+        if (res.fromBackend) {
+          const merged = mergeFleetUpdates(
+            res.buses,
+            true,
+            Boolean(opts?.bypassDropGuard)
+          );
+          const sampleMedian = merged.find(
+            (b) => typeof b.fleetMedianPingIntervalSec === "number"
+          )?.fleetMedianPingIntervalSec;
+          if (typeof sampleMedian === "number") {
+            setFleetMedianPingIntervalSec(sampleMedian);
+          }
           setBuses(merged);
           setDataSource("live_tgsrtc");
           setFeedError(false);
+          setFeedErrorReason(null);
+          setLastClientError(null);
+          setIsUpdatingFeed(Boolean(res.stale));
+          setLastFetchStatus(
+            res.stale
+              ? `OK (${res.httpStatus ?? 200}, stale)`
+              : `OK (${res.httpStatus ?? 200})`
+          );
         } else {
+          const reason = res.errorReason ?? "Unable to reach live transit feed";
+          if (busesMapRef.current.size === 0) {
+            setDataSource("offline");
+            setFeedError(true);
+          } else {
+            setIsUpdatingFeed(true);
+          }
+          setFeedErrorReason(reason);
+          setLastClientError(reason);
+          setLastFetchStatus(
+            res.httpStatus ? `HTTP ${res.httpStatus}` : "Failed"
+          );
+        }
+      } catch (err: unknown) {
+        const msg =
+          err instanceof Error && err.message ? err.message : "Fetch error";
+        if (busesMapRef.current.size === 0) {
           setDataSource("offline");
           setFeedError(true);
+        } else {
+          setIsUpdatingFeed(true);
         }
+        setFeedErrorReason(msg);
+        setLastClientError(msg);
+        setLastFetchStatus("Error");
+        setLastFetchAt(new Date().toISOString());
       } finally {
         setLoadingLiveFeed(false);
       }
@@ -664,8 +884,26 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
     [mergeFleetUpdates]
   );
 
+  const setShowUnverified = useCallback(
+    (show: boolean) => {
+      showUnverifiedRef.current = show;
+      setShowUnverifiedState(show);
+      void refreshNearbyAt(
+        DEFAULT_HYDERABAD_LAT,
+        DEFAULT_HYDERABAD_LON,
+        DEFAULT_RADIUS_KM,
+        { includeUnverified: show, bypassDropGuard: true }
+      );
+    },
+    [refreshNearbyAt]
+  );
+
   const retryLiveFeed = useCallback(async () => {
-    await refreshNearbyAt(17.4375, 78.4483, 8);
+    await refreshNearbyAt(
+      DEFAULT_HYDERABAD_LAT,
+      DEFAULT_HYDERABAD_LON,
+      DEFAULT_RADIUS_KM
+    );
   }, [refreshNearbyAt]);
 
   const pinBus = useCallback(
@@ -714,7 +952,18 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       isNightServiceIST,
       dataSource,
       loadingLiveFeed,
+      isUpdatingFeed,
       feedError,
+      feedErrorReason,
+      pipelineCounts,
+      fleetMedianPingIntervalSec,
+      showOutOfService,
+      setShowOutOfService,
+      showUnverified,
+      setShowUnverified,
+      lastFetchStatus,
+      lastClientError,
+      lastFetchAt,
       retryLiveFeed,
       selectedBusId,
       setSelectedBusId,
@@ -752,7 +1001,17 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       isNightServiceIST,
       dataSource,
       loadingLiveFeed,
+      isUpdatingFeed,
       feedError,
+      feedErrorReason,
+      pipelineCounts,
+      fleetMedianPingIntervalSec,
+      showOutOfService,
+      showUnverified,
+      setShowUnverified,
+      lastFetchStatus,
+      lastClientError,
+      lastFetchAt,
       retryLiveFeed,
       selectedBusId,
       setSelectedBusId,

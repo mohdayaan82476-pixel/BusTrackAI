@@ -4,6 +4,55 @@ export type BusMotionState = "moving" | "slow_traffic" | "stopped" | "arrived";
 
 export type BusLifecycleState = "live" | "signal_lost" | "trip_ended";
 
+export type BusServiceStatus =
+  | "live"
+  | "signal_lost"
+  | "parked"
+  | "not_in_service";
+
+export type BusVerificationCategory =
+  | "scheduled_in_service"
+  | "moving_gps_only"
+  | "parked"
+  | "unverified"
+  | "out_of_service";
+
+export type TripMatchType =
+  | "exact_trip_id"
+  | "exact_trip_id_start_time"
+  | "unmatched";
+
+export interface VehiclePingSample {
+  tsUnix: number;
+  lat: number;
+  lng: number;
+  speedKmh: number;
+}
+
+export interface BusDiagnostics {
+  vehicleId: string;
+  tripId: string | null;
+  routeId: string | null;
+  startDate: string | null;
+  startTime: string | null;
+  tripMatchMethod: TripMatchType;
+  matchedTripFirstStopTime: string | null;
+  matchedTripLastStopTime: string | null;
+  matchedTripFirstStopIST: string | null;
+  matchedTripLastStopIST: string | null;
+  scheduledEndUnix: number | null;
+  routeLastTripEndUnix: number | null;
+  rawDelayMins: number | null;
+  plausibilityReason: string | null;
+  lastPings: VehiclePingSample[];
+  displacementMeters10m: number | null;
+  routeProgressMeters10m: number | null;
+  zeroSpeedStreak: number;
+  busMedianPingIntervalSec: number | null;
+  fleetMedianPingIntervalSec: number;
+  liveThresholdSec: number;
+}
+
 export type ServiceType = "pushpak" | "express" | "ordinary";
 
 export type ServiceFilterChip = "city" | "pushpak" | "intercity";
@@ -65,12 +114,136 @@ export interface BusTelemetry {
   routeId?: string | null;
   serverTimestampMs?: number | null;
   lifecycleState?: BusLifecycleState;
+  serviceStatus?: BusServiceStatus;
+  statusNote?: string | null;
+  tripMatchMethod?: TripMatchType;
+  isOutOfService?: boolean;
+  isParked?: boolean;
+  pingTimestampsSec?: number[];
+  fleetMedianPingIntervalSec?: number;
+  busMedianPingIntervalSec?: number | null;
+  liveThresholdSec?: number;
+  missedPollCount?: number;
+  scheduleUnavailable?: boolean;
+  verificationCategory?: BusVerificationCategory;
+  inStationaryCluster?: boolean;
+  nearbyStationaryCount?: number;
+  displacement10mMeters?: number | null;
+  pingSpan10mSec?: number | null;
+  activeReason?: string | null;
+  diagnostics?: BusDiagnostics;
   tripCompleted?: boolean;
   actualDelayMins?: number | null;
   mlPredictedDelayMins?: number;
   congestionLevel?: "Low" | "Moderate" | "High";
   mlConfidence?: number;
   stale?: boolean;
+}
+
+export interface BusCategoryCounts {
+  scheduledInService: number;
+  movingGpsOnly: number;
+  parked: number;
+  unverified: number;
+  outOfService: number;
+}
+
+export interface GpsOnlyBreakdownBuckets {
+  total: number;
+  pingAge: {
+    under2m: number;
+    twoTo5m: number;
+    fiveTo10m: number;
+    tenTo15m: number;
+    over15m: number;
+  };
+  speedKmh: {
+    zero: number;
+    oneTo5: number;
+    fiveTo20: number;
+    over20: number;
+  };
+  displacement10m: {
+    under50m: number;
+    fiftyTo100m: number;
+    hundredTo300m: number;
+    over300m: number;
+  };
+  inStationaryCluster: number;
+}
+
+export interface GpsOnlyBreakdownReport {
+  movingOnly: GpsOnlyBreakdownBuckets;
+  allGpsOnly: GpsOnlyBreakdownBuckets;
+}
+
+export interface GpsOnlySampleBus {
+  vehicleId: string;
+  pingAgeSec: number | null;
+  speedKmh: number;
+  displacement10mMeters: number | null;
+  span10mSec: number | null;
+  inStationaryCluster: boolean;
+  nearbyStationaryCount: number;
+  category: BusVerificationCategory;
+  reason: string;
+}
+
+export interface FailedBusSample {
+  vehicleId: string;
+  lastPingAgeSec: number | null;
+  speedKmh: number;
+  tripId: string | null;
+  failingReason: string;
+}
+
+export interface ActiveFilterFunnel {
+  rawFeed: number;
+  afterHyderabad: number;
+  afterActive: number;
+  categoryCounts: BusCategoryCounts;
+  noTripIdInVp: number;
+  tripIdMissingInTu: number;
+  noStaticTripMatch: number;
+  pingOlderThanThreshold: number;
+  neverMovedOrDepot: number;
+  inStationaryClusterCount: number;
+  outOfServiceEnded: number;
+  gpsOnlyBreakdown: GpsOnlyBreakdownReport;
+  gpsOnlySamples: GpsOnlySampleBus[];
+  failedSamples: FailedBusSample[];
+}
+
+export interface PollFeedFetchResult {
+  httpStatus: number | null;
+  bytes: number | null;
+  entityCount: number;
+  durationMs: number;
+  fromCache: boolean;
+  error?: string | null;
+}
+
+export interface PollLogEntry {
+  pollSeq: number;
+  timestampIso: string;
+  timestampIST: string;
+  instanceId: string;
+  pingHistorySize: number;
+  accepted: boolean;
+  rejectionReason: string | null;
+  staleServed: boolean;
+  vehiclePositions: PollFeedFetchResult;
+  tripUpdates: PollFeedFetchResult;
+  funnel: {
+    rawFeed: number;
+    afterHyderabad: number;
+    scheduledInService: number;
+    movingGpsOnly: number;
+    parked: number;
+    unverified: number;
+    outOfService: number;
+    finalAfterHysteresis: number;
+  };
 }
 
 export interface RouteSummary {
@@ -243,13 +416,18 @@ export interface BusStopsTimelineResponse {
   routeName: string;
   tripId?: string | null;
   source: "gtfs_stop_times" | "trip_updates" | "synthesized";
-  status?: "live" | "stopped" | "signal_lost" | "trip_ended";
+  status?: "live" | "stopped" | "parked" | "signal_lost" | "trip_ended" | "not_in_service";
+  serviceStatus?: BusServiceStatus;
+  tripMatchMethod?: TripMatchType;
   statusMessage?: string | null;
   gpsAgeSeconds?: number | null;
   isBusStopped?: boolean;
+  isParked?: boolean;
+  isOutOfService?: boolean;
   currentStopIndex: number;
   progressRatio: number;
   mlPredictedDelayMins: number;
+  actualDelayMins?: number | null;
   stops: BusStopTimelineItem[];
   stale?: boolean;
 }

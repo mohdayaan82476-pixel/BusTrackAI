@@ -44,40 +44,62 @@ function parseClockLabelToMinutes(
 
 function formatScheduleSubtext(
   stop: BusStopTimelineItem,
-  bus: BusTelemetry
+  bus: BusTelemetry,
+  opts: {
+    allowScheduledTimes: boolean;
+    allowDelay: boolean;
+    isNotInService: boolean;
+  }
 ): string {
-  const schedMins = parseClockLabelToMinutes(stop.scheduledTime);
-  const predMins = parseClockLabelToMinutes(stop.predictedArrivalTime);
-
-  let delayMins: number | null = null;
-  if (schedMins !== null && predMins !== null) {
-    let diff = predMins - schedMins;
-    if (diff < -720) diff += 1440;
-    if (diff > 720) diff -= 1440;
-    delayMins = Math.round(diff);
-  } else if (typeof bus.actualDelayMins === "number") {
-    delayMins = Math.round(bus.actualDelayMins);
-  } else if (typeof bus.delayMinutes === "number" && bus.delayMinutes !== 0) {
-    delayMins = Math.round(bus.delayMinutes);
+  if (opts.isNotInService) {
+    return `${stop.distanceKm} km`;
   }
 
-  if (stop.scheduledTime) {
+  let delayMins: number | null = null;
+  if (opts.allowDelay) {
+    const schedMins = parseClockLabelToMinutes(stop.scheduledTime);
+    const predMins = parseClockLabelToMinutes(stop.predictedArrivalTime);
+    if (schedMins !== null && predMins !== null) {
+      let diff = predMins - schedMins;
+      if (diff < -720) diff += 1440;
+      if (diff > 720) diff -= 1440;
+      if (Math.abs(diff) <= 45) {
+        delayMins = Math.round(diff);
+      }
+    } else if (
+      typeof bus.actualDelayMins === "number" &&
+      Number.isFinite(bus.actualDelayMins) &&
+      Math.abs(bus.actualDelayMins) <= 45
+    ) {
+      delayMins = Math.round(bus.actualDelayMins);
+    }
+  }
+
+  if (opts.allowScheduledTimes && stop.scheduledTime) {
     if (delayMins !== null && delayMins >= 1) {
       return `Scheduled ${stop.scheduledTime} · ${delayMins} min late`;
     }
     if (delayMins !== null && delayMins <= -1) {
       return `Scheduled ${stop.scheduledTime} · ${Math.abs(delayMins)} min early`;
     }
-    return `Scheduled ${stop.scheduledTime} · On time`;
+    if (opts.allowDelay && delayMins === 0) {
+      return `Scheduled ${stop.scheduledTime} · On time`;
+    }
+    return `Scheduled ${stop.scheduledTime}`;
   }
 
-  if (delayMins !== null && delayMins >= 1) {
+  if (opts.allowDelay && delayMins !== null && delayMins >= 1) {
     return `${stop.distanceKm} km · ${delayMins} min late`;
   }
   return `${stop.distanceKm} km`;
 }
 
-function formatLiveEtaMainText(stop: BusStopTimelineItem): string {
+function formatLiveEtaMainText(
+  stop: BusStopTimelineItem,
+  opts: { isNotInService: boolean; isParked: boolean }
+): string {
+  if (opts.isNotInService) return "";
+  if (opts.isParked) return "—";
   if (stop.etaMinutes === null || !Number.isFinite(stop.etaMinutes)) {
     return "—";
   }
@@ -96,8 +118,28 @@ export function LiveRouteTimeline({
   onNextStopOffscreenChange,
 }: LiveRouteTimelineProps) {
   const stops = useMemo(() => timeline?.stops ?? [], [timeline?.stops]);
-  const isSignalLost = timeline?.status === "signal_lost";
-  const isTripEnded = timeline?.status === "trip_ended";
+  const isNotInService =
+    timeline?.status === "not_in_service" ||
+    timeline?.status === "trip_ended" ||
+    Boolean(timeline?.isOutOfService) ||
+    bus.serviceStatus === "not_in_service" ||
+    Boolean(bus.isOutOfService);
+  const isParked =
+    !isNotInService &&
+    (timeline?.status === "parked" ||
+      Boolean(timeline?.isParked) ||
+      bus.serviceStatus === "parked" ||
+      Boolean(bus.isParked));
+  const isSignalLost = !isNotInService && timeline?.status === "signal_lost";
+  const isTripEnded = isNotInService;
+  const isUnmatched =
+    (timeline?.tripMatchMethod ?? bus.tripMatchMethod) === "unmatched";
+  const allowScheduledTimes = !isNotInService && !isUnmatched;
+  const allowDelay =
+    !isNotInService &&
+    !isUnmatched &&
+    typeof (timeline?.actualDelayMins ?? bus.actualDelayMins) === "number" &&
+    Math.abs((timeline?.actualDelayMins ?? bus.actualDelayMins) as number) <= 45;
 
   const [passedExpanded, setPassedExpanded] = useState(false);
 
@@ -109,10 +151,10 @@ export function LiveRouteTimeline({
         upcomingStops: [] as BusStopTimelineItem[],
       };
     }
-    if (isTripEnded) {
+    if (isNotInService) {
       return {
-        passedStops: stops,
-        upcomingStops: [] as BusStopTimelineItem[],
+        passedStops: [] as BusStopTimelineItem[],
+        upcomingStops: stops,
       };
     }
     const firstActiveIdx = stops.findIndex(
@@ -128,7 +170,7 @@ export function LiveRouteTimeline({
       passedStops: stops.slice(0, firstActiveIdx),
       upcomingStops: stops.slice(firstActiveIdx),
     };
-  }, [stops, isTripEnded]);
+  }, [stops, isNotInService]);
 
   const nextStopId = upcomingStops[0]?.id ?? null;
 
@@ -306,7 +348,7 @@ export function LiveRouteTimeline({
     return (
       <div className="rounded-card border border-line bg-canvas p-4 text-center">
         <p className="text-[13px] font-medium text-muted">
-          Stop list unavailable
+          Stops unavailable
         </p>
         {onRetry && (
           <button
@@ -378,7 +420,7 @@ export function LiveRouteTimeline({
                       <p className="truncate text-[12px] font-medium text-muted">
                         {cleanName}
                       </p>
-                      {stop.scheduledTime && (
+                      {allowScheduledTimes && stop.scheduledTime && (
                         <span className="shrink-0 text-[11px] text-muted tabular-nums">
                           {stop.scheduledTime}
                         </span>
@@ -396,13 +438,24 @@ export function LiveRouteTimeline({
       {upcomingStops.length > 0 && (
         <div className="relative space-y-0">
           {upcomingStops.map((stop, idx) => {
-            const isNextStop = idx === 0;
+            const isNextStop =
+              idx === 0 && !isNotInService && !isParked && !isUnmatched;
             const isLast = idx === upcomingStops.length - 1;
             const cleanName = formatStopName(stop.name);
-            const etaMain = formatLiveEtaMainText(stop);
-            const scheduleSub = formatScheduleSubtext(stop, bus);
+            const etaMain = formatLiveEtaMainText(stop, {
+              isNotInService,
+              isParked,
+            });
+            const scheduleSub = formatScheduleSubtext(stop, bus, {
+              allowScheduledTimes,
+              allowDelay,
+              isNotInService,
+            });
             const isEtaUnavailable =
-              stop.etaMinutes === null || !Number.isFinite(stop.etaMinutes);
+              isNotInService ||
+              isParked ||
+              stop.etaMinutes === null ||
+              !Number.isFinite(stop.etaMinutes);
 
             return (
               <div
@@ -459,19 +512,21 @@ export function LiveRouteTimeline({
                     </p>
                   </div>
 
-                  <span
-                    className={`shrink-0 text-right text-[14px] font-bold leading-snug tabular-nums ${
-                      isEtaUnavailable
-                        ? "text-muted"
-                        : isSignalLost
-                          ? "text-delay"
-                          : isNextStop
-                            ? "text-live"
-                            : "text-ink"
-                    }`}
-                  >
-                    {etaMain}
-                  </span>
+                  {!isNotInService && (
+                    <span
+                      className={`shrink-0 text-right text-[14px] font-bold leading-snug tabular-nums ${
+                        isEtaUnavailable
+                          ? "text-muted"
+                          : isSignalLost
+                            ? "text-delay"
+                            : isNextStop
+                              ? "text-live"
+                              : "text-ink"
+                      }`}
+                    >
+                      {etaMain}
+                    </span>
+                  )}
                 </div>
               </div>
             );

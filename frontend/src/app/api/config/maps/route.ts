@@ -1,19 +1,15 @@
 import { NextResponse } from "next/server";
+import {
+  resolveServerGoogleMapsApiKey,
+  resolveServerGoogleMapsMapId,
+} from "@/lib/mapsConfig";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 export async function GET() {
-  const apiKey = (
-    process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ||
-    process.env.GOOGLE_MAPS_API_KEY ||
-    ""
-  ).trim();
-  const mapId = (
-    process.env.NEXT_PUBLIC_GOOGLE_MAPS_MAP_ID ||
-    process.env.GOOGLE_MAPS_MAP_ID ||
-    "DEMO_MAP_ID"
-  ).trim();
+  const apiKey = resolveServerGoogleMapsApiKey();
+  const mapId = resolveServerGoogleMapsMapId();
 
   return NextResponse.json(
     { apiKey, mapId },

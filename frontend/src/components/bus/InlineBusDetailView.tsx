@@ -108,10 +108,10 @@ export function InlineBusDetailView({
     return () => clearInterval(timer);
   }, [mode, busId]);
 
-  // Adaptive polling: 5s while LIVE, 10s while SIGNAL_LOST (jumps straight back to LIVE on fresh ping)
+  // Adaptive polling: 5s while LIVE/PARKED, 10s while SIGNAL_LOST, 15s while NOT_IN_SERVICE
   const currentPhase = lifecycle.phase;
   useEffect(() => {
-    if (mode !== "live" || !busId || currentPhase === "TRIP_ENDED") return;
+    if (mode !== "live" || !busId) return;
     let active = true;
 
     const poll = async () => {
@@ -130,7 +130,12 @@ export function InlineBusDetailView({
     };
 
     void poll();
-    const intervalMs = currentPhase === "SIGNAL_LOST" ? 10_000 : 5_000;
+    const intervalMs =
+      currentPhase === "NOT_IN_SERVICE"
+        ? 15_000
+        : currentPhase === "SIGNAL_LOST"
+          ? 10_000
+          : 5_000;
     const timer = setInterval(() => {
       void poll();
     }, intervalMs);
@@ -158,8 +163,8 @@ export function InlineBusDetailView({
           origin: res.origin,
           destination: res.destination,
           corridor: "TGSRTC Scheduled",
-          lat: res.stops[0]?.lat ?? 17.4375,
-          lng: res.stops[0]?.lng ?? 78.4483,
+          lat: res.stops[0]?.lat ?? 17.385,
+          lng: res.stops[0]?.lng ?? 78.4867,
           bearing: 0,
           speedKmh: 0,
           distanceKm: 0,
@@ -357,11 +362,21 @@ export function InlineBusDetailView({
       ? computeTelemetryAgeSec(lifecycle.lastKnownTimestampMs, nowTickMs)
       : lifecycle.lastComputedAgeSec;
   const isAlertSet = notifiedBusIds.includes(bus.id);
-  const cleanNextStop = formatStopName(bus.nextStop);
+  const isUnmatched = bus.tripMatchMethod === "unmatched";
+  const showNextStop =
+    phase !== "NOT_IN_SERVICE" &&
+    phase !== "PARKED" &&
+    !isUnmatched &&
+    Boolean(bus.nextStop?.trim());
+  const cleanNextStop = showNextStop ? formatStopName(bus.nextStop) : "";
+  const showEndsTime =
+    phase !== "NOT_IN_SERVICE" &&
+    !isUnmatched &&
+    Boolean(bus.scheduledEndIST);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
-      {/* Pinned Header: Back + Route chip & single State chip + 2-line title + Next/Ends row */}
+      {/* Pinned Header: Back + Route chip & single Status chip + 2-line title + Next/Ends row */}
       <header className="shrink-0 border-b border-line bg-surface px-4 pt-2 pb-3">
         <div className="mb-2 flex items-center">
           <button
@@ -374,9 +389,15 @@ export function InlineBusDetailView({
           </button>
         </div>
 
-        {/* Route chip + Single compact Signal State chip */}
+        {/* Route chip + Single compact Status chip */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex h-7 min-w-[48px] max-w-[84px] shrink-0 items-center justify-center rounded-chip bg-brand px-2 text-[13px] font-bold text-white tabular-nums">
+          <div
+            className={`flex h-7 min-w-[48px] max-w-[84px] shrink-0 items-center justify-center rounded-chip px-2 text-[13px] font-bold tabular-nums ${
+              phase === "NOT_IN_SERVICE"
+                ? "border border-line bg-subtle text-muted"
+                : "bg-brand text-white"
+            }`}
+          >
             <span className="truncate">{bus.routeNumber || "BUS"}</span>
           </div>
 
@@ -391,29 +412,48 @@ export function InlineBusDetailView({
               Signal lost · {formatSignalAgeLabel(ageSec)}
             </span>
           )}
-          {phase === "TRIP_ENDED" && (
+          {phase === "PARKED" && (
             <span className="inline-flex shrink-0 items-center rounded-pill border border-line bg-subtle px-2.5 py-0.5 text-[11px] font-semibold text-muted">
-              Trip ended
+              Parked
+            </span>
+          )}
+          {phase === "NOT_IN_SERVICE" && (
+            <span className="inline-flex shrink-0 items-center rounded-pill border border-line bg-subtle px-2.5 py-0.5 text-[11px] font-semibold text-muted">
+              Not in service
             </span>
           )}
         </div>
 
-        {/* Route title (max 2 lines, no "towards ...") */}
+        {/* Route title (max 2 lines) */}
         <h2 className="mt-2 line-clamp-2 text-[15px] font-semibold leading-snug text-ink">
           {title}
         </h2>
 
-        {/* Next stop + Ends time on the same row as small grey text */}
-        <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-muted tabular-nums">
-          <span className="min-w-0 truncate">Next: {cleanNextStop}</span>
-          {bus.scheduledEndIST && (
-            <span className="shrink-0">Ends {bus.scheduledEndIST}</span>
-          )}
-        </div>
+        {/* Next stop + Ends time (hidden when unmatched, parked, or not in service) */}
+        {(showNextStop || showEndsTime) && (
+          <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-muted tabular-nums">
+            <span className="min-w-0 truncate">
+              {showNextStop ? `Next: ${cleanNextStop}` : ""}
+            </span>
+            {showEndsTime && (
+              <span className="shrink-0">Ends {bus.scheduledEndIST}</span>
+            )}
+          </div>
+        )}
 
-        {/* Single calm note under next-stop when signal is lost */}
+        {/* Single calm status line */}
         {phase === "SIGNAL_LOST" && (
           <p className="mt-0.5 text-[11px] text-muted">ETAs are last known</p>
+        )}
+        {phase === "PARKED" && (
+          <p className="mt-0.5 text-[11px] text-muted">
+            Parked / not moving · ETAs unavailable
+          </p>
+        )}
+        {phase === "LIVE" && (bus.scheduleUnavailable || isUnmatched) && (
+          <p className="mt-0.5 text-[11px] text-muted tabular-nums">
+            Live · schedule unavailable · {Math.round(bus.speedKmh)} km/h
+          </p>
         )}
       </header>
 
@@ -424,17 +464,10 @@ export function InlineBusDetailView({
           onPointerDown={(e) => e.stopPropagation()}
           className="thin-scrollbar min-h-0 flex-1 overflow-y-auto px-4 pt-3 pb-4"
         >
-          {phase === "TRIP_ENDED" && (
+          {phase === "NOT_IN_SERVICE" && (
             <div className="mb-3 rounded-card border border-line bg-subtle p-3.5 text-ink">
-              <p className="text-[14px] font-semibold text-ink">
-                Trip ended
-                {bus.scheduledEndIST ? ` at ${bus.scheduledEndIST}` : ""}
-              </p>
-              <p className="mt-0.5 text-[12px] text-muted">
-                Final stop:{" "}
-                {formatStopName(
-                  bus.stops[bus.stops.length - 1]?.name ?? bus.destination
-                )}
+              <p className="text-[13px] font-semibold text-muted">
+                Not in service · trip data not updated
               </p>
               <button
                 type="button"
@@ -474,7 +507,7 @@ export function InlineBusDetailView({
           {timelineError && (!timeline || timeline.stops.length === 0) ? (
             <div className="rounded-card border border-line bg-canvas p-4 text-center">
               <p className="text-[13px] font-semibold text-ink">
-                Stop list unavailable
+                Stops unavailable
               </p>
               <button
                 type="button"
@@ -488,11 +521,22 @@ export function InlineBusDetailView({
           ) : (
             <LiveRouteTimeline
               timeline={
-                timeline && phase === "SIGNAL_LOST"
-                  ? { ...timeline, status: "signal_lost" }
-                  : timeline && phase === "TRIP_ENDED"
-                    ? { ...timeline, status: "trip_ended" }
-                    : timeline
+                timeline
+                  ? {
+                      ...timeline,
+                      status:
+                        phase === "NOT_IN_SERVICE"
+                          ? "not_in_service"
+                          : phase === "SIGNAL_LOST"
+                            ? "signal_lost"
+                            : phase === "PARKED"
+                              ? "parked"
+                              : timeline.status,
+                      isOutOfService:
+                        phase === "NOT_IN_SERVICE" || timeline.isOutOfService,
+                      isParked: phase === "PARKED" || timeline.isParked,
+                    }
+                  : null
               }
               bus={bus}
               loading={timelineLoading}
@@ -504,7 +548,7 @@ export function InlineBusDetailView({
         </div>
 
         {/* Shown ONLY when the next stop is scrolled off-screen */}
-        {nextStopOffscreen && phase !== "TRIP_ENDED" && (
+        {nextStopOffscreen && phase !== "NOT_IN_SERVICE" && phase !== "PARKED" && (
           <button
             type="button"
             onClick={() => jumpToNextStopRef.current()}
@@ -516,8 +560,8 @@ export function InlineBusDetailView({
         )}
       </div>
 
-      {/* Pinned 48px Notify CTA with 16px padding so it never covers the last stop */}
-      {phase !== "TRIP_ENDED" && (
+      {/* Pinned 48px Notify CTA — removed for NOT_IN_SERVICE buses */}
+      {phase !== "NOT_IN_SERVICE" && (
         <div className="shrink-0 border-t border-line bg-surface p-4">
           <button
             type="button"

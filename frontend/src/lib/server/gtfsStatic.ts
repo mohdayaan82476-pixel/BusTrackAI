@@ -29,6 +29,12 @@ export interface CanonicalStopEntry {
   offsetSec: number;
 }
 
+export interface TripFrequencyWindow {
+  startSec: number;
+  endSec: number;
+  headwaySec: number;
+}
+
 export interface GtfsStaticData {
   loadedAtMs: number;
   sourceUrl: string;
@@ -38,6 +44,9 @@ export interface GtfsStaticData {
   hyderabadStops: GtfsStop[];
   trips: Map<string, { routeId: string; shapeId: string | null }>;
   tripWindows: Map<string, [number, number]>;
+  tripFrequencies: Map<string, TripFrequencyWindow[]>;
+  routeFirstTripStartSec: Map<string, number>;
+  routeLastTripEndSec: Map<string, number>;
   routeCanonicalStops: Map<string, CanonicalStopEntry[]>;
   routeDepartures: Map<string, number[]>;
   stopToRoutes: Map<string, string[]>;
@@ -51,7 +60,7 @@ interface GtfsStaticGlobalStore {
   lastAttemptMs: number | null;
 }
 
-const GLOBAL_KEY = "__SMARTBUS_GTFS_STATIC_V1__";
+const GLOBAL_KEY = "__SMARTBUS_GTFS_STATIC_V2__";
 const RETRY_COOLDOWN_MS = 60_000;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 
@@ -262,6 +271,9 @@ function downsamplePath(points: LatLng[], maxPoints = 72): LatLng[] {
 
 async function loadGtfsStaticFromNetwork(): Promise<GtfsStaticData> {
   const sourceUrl = getGtfsStaticUrl();
+  if (!sourceUrl || sourceUrl.toLowerCase() === "none" || sourceUrl.toLowerCase() === "off") {
+    throw new Error("GTFS_STATIC_URL is not configured");
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
 
@@ -269,6 +281,9 @@ async function loadGtfsStaticFromNetwork(): Promise<GtfsStaticData> {
   try {
     const res = await fetch(sourceUrl, {
       cache: "no-store",
+      headers: {
+        "User-Agent": "SmartBusApp/1.0",
+      },
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -287,6 +302,9 @@ async function loadGtfsStaticFromNetwork(): Promise<GtfsStaticData> {
   const hyderabadStops: GtfsStop[] = [];
   const trips = new Map<string, { routeId: string; shapeId: string | null }>();
   const tripWindows = new Map<string, [number, number]>();
+  const tripFrequencies = new Map<string, TripFrequencyWindow[]>();
+  const routeFirstTripStartSec = new Map<string, number>();
+  const routeLastTripEndSec = new Map<string, number>();
   const routeCanonicalStops = new Map<string, CanonicalStopEntry[]>();
   const routeCanonicalShapeIds = new Map<string, string>();
   const routeDeparturesSet = new Map<string, Set<number>>();
@@ -408,7 +426,17 @@ async function loadGtfsStaticFromNetwork(): Promise<GtfsStaticData> {
           deps = new Set<number>();
           routeDeparturesSet.set(tripMeta.routeId, deps);
         }
-        deps.add(firstSec % 86400);
+        // Preserve raw GTFS seconds (including >= 86400 for past-midnight trips)
+        deps.add(firstSec);
+
+        const prevFirst = routeFirstTripStartSec.get(tripMeta.routeId);
+        if (prevFirst === undefined || firstSec < prevFirst) {
+          routeFirstTripStartSec.set(tripMeta.routeId, firstSec);
+        }
+        const prevLast = routeLastTripEndSec.get(tripMeta.routeId);
+        if (prevLast === undefined || lastSec > prevLast) {
+          routeLastTripEndSec.set(tripMeta.routeId, lastSec);
+        }
       }
 
       const existingCanonical = routeCanonicalStops.get(tripMeta.routeId);
@@ -462,6 +490,42 @@ async function loadGtfsStaticFromNetwork(): Promise<GtfsStaticData> {
       });
     });
     flushTrip();
+  }
+
+  // 4b. frequencies.txt (optional repeating trip windows)
+  const freqEntry = entries.get("frequencies.txt");
+  if (freqEntry) {
+    let idxTrip = -1;
+    let idxStart = -1;
+    let idxEnd = -1;
+    let idxHeadway = -1;
+    await streamZipEntryLines(zipBuffer, freqEntry, (line, row) => {
+      if (!line) return;
+      const cols = splitCsvLine(line);
+      if (row === 0) {
+        idxTrip = cols.indexOf("trip_id");
+        idxStart = cols.indexOf("start_time");
+        idxEnd = cols.indexOf("end_time");
+        idxHeadway = cols.indexOf("headway_secs");
+        return;
+      }
+      const tripId = cols[idxTrip]?.trim();
+      const startSec = parseGtfsTimeToSec(cols[idxStart]);
+      const endSec = parseGtfsTimeToSec(cols[idxEnd]);
+      const headwaySec = Number.parseInt(cols[idxHeadway] ?? "", 10);
+      if (
+        !tripId ||
+        startSec === null ||
+        endSec === null ||
+        !Number.isFinite(headwaySec) ||
+        headwaySec <= 0
+      ) {
+        return;
+      }
+      const list = tripFrequencies.get(tripId) ?? [];
+      list.push({ startSec, endSec, headwaySec });
+      tripFrequencies.set(tripId, list);
+    });
   }
 
   // Build stopToRoutes index + refine route origin/destination from canonical endpoints
@@ -565,6 +629,9 @@ async function loadGtfsStaticFromNetwork(): Promise<GtfsStaticData> {
     hyderabadStops,
     trips,
     tripWindows,
+    tripFrequencies,
+    routeFirstTripStartSec,
+    routeLastTripEndSec,
     routeCanonicalStops,
     routeDepartures,
     stopToRoutes,

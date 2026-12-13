@@ -236,9 +236,14 @@ export function classifyTransitCategory(bus: BusTelemetry): TransitCategoryTab {
     return "intercity";
   }
 
-  // 4-digit pure numeric TGSRTC district service codes (e.g. 1963, 7650, 9930)
-  const trimmedCode = bus.routeNumber.trim();
-  if (/^\d{4,}$/.test(trimmedCode)) {
+  // Only classify 4+ digit numeric route codes as intercity when static route metadata is present
+  // (avoid misclassifying numeric vehicle IDs as intercity when static GTFS is not loaded).
+  const trimmedCode = (bus.routeNumber || "").trim();
+  const isVehicleFallback =
+    bus.routeName.startsWith("Bus ") ||
+    trimmedCode === bus.id.trim() ||
+    trimmedCode === bus.vehiclePlate.trim();
+  if (!isVehicleFallback && /^\d{4,}$/.test(trimmedCode)) {
     return "intercity";
   }
 
