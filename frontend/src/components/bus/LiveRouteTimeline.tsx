@@ -15,6 +15,8 @@ import {
   BusTelemetry,
 } from "@/types/transit";
 import { formatStopName } from "@/lib/formatTransit";
+import { useLocalTimelineEtas } from "@/lib/localEta";
+import { isUnverifiedVehicleCategory } from "@/lib/transitPlausibility";
 
 interface LiveRouteTimelineProps {
   timeline: BusStopsTimelineResponse | null;
@@ -49,8 +51,16 @@ function formatScheduleSubtext(
     allowScheduledTimes: boolean;
     allowDelay: boolean;
     isNotInService: boolean;
+    isScheduledNotLiveGps: boolean;
   }
 ): string {
+  if (opts.isScheduledNotLiveGps) {
+    if (opts.allowScheduledTimes && stop.scheduledTime) {
+      return `Scheduled · not live GPS · ${stop.scheduledTime}`;
+    }
+    return "Scheduled · not live GPS";
+  }
+
   if (opts.isNotInService) {
     return `${stop.distanceKm} km`;
   }
@@ -95,25 +105,34 @@ function formatScheduleSubtext(
 }
 
 function formatLiveEtaMainText(
-  stop: BusStopTimelineItem,
-  opts: { isNotInService: boolean; isParked: boolean }
+  displayedEtaMins: number | null,
+  opts: {
+    isNotInService: boolean;
+    isParked: boolean;
+    isUnverified: boolean;
+    isScheduledNotLiveGps: boolean;
+    scheduledTime?: string | null;
+  }
 ): string {
+  if (opts.isUnverified) return "—";
+  if (opts.isScheduledNotLiveGps) {
+    return opts.scheduledTime ? opts.scheduledTime : "—";
+  }
   if (opts.isNotInService) return "";
   if (opts.isParked) return "—";
-  if (stop.etaMinutes === null || !Number.isFinite(stop.etaMinutes)) {
+  if (displayedEtaMins === null || !Number.isFinite(displayedEtaMins)) {
     return "—";
   }
-  if (stop.etaMinutes <= 0) {
+  if (displayedEtaMins <= 0) {
     return "Arriving";
   }
-  return `${Math.round(stop.etaMinutes)} min`;
+  return `in ${Math.round(displayedEtaMins)} min`;
 }
 
 export function LiveRouteTimeline({
   timeline,
   bus,
   loading = false,
-  onRetry,
   scrollContainerRef,
   onNextStopOffscreenChange,
 }: LiveRouteTimelineProps) {
@@ -132,12 +151,27 @@ export function LiveRouteTimeline({
       Boolean(bus.isParked));
   const isSignalLost = !isNotInService && timeline?.status === "signal_lost";
   const isTripEnded = isNotInService;
-  const isUnmatched =
-    (timeline?.tripMatchMethod ?? bus.tripMatchMethod) === "unmatched";
-  const allowScheduledTimes = !isNotInService && !isUnmatched;
+  const matchMethod = timeline?.tripMatchMethod ?? bus.tripMatchMethod;
+  const isUnmatched = matchMethod === "unmatched";
+  const isUnverified =
+    isUnverifiedVehicleCategory(bus.verificationCategory) || isUnmatched;
+  const isExactTripMatch =
+    !isUnverified &&
+    (matchMethod === "exact_trip_id" ||
+      matchMethod === "exact_trip_id_start_time");
+  const isPastFreshness =
+    isSignalLost ||
+    isNotInService ||
+    (typeof bus.gpsAgeSeconds === "number" &&
+      bus.gpsAgeSeconds >= (bus.liveThresholdSec ?? 300));
+  const isScheduledNotLiveGps = isExactTripMatch && isPastFreshness;
+
+  // Never show scheduled times or labels for unverified vehicles
+  const allowScheduledTimes = !isUnverified && (isExactTripMatch || !isNotInService);
   const allowDelay =
+    !isUnverified &&
     !isNotInService &&
-    !isUnmatched &&
+    !isScheduledNotLiveGps &&
     typeof (timeline?.actualDelayMins ?? bus.actualDelayMins) === "number" &&
     Math.abs((timeline?.actualDelayMins ?? bus.actualDelayMins) as number) <= 45;
 
@@ -173,6 +207,17 @@ export function LiveRouteTimeline({
   }, [stops, isNotInService]);
 
   const nextStopId = upcomingStops[0]?.id ?? null;
+
+  // Local 30s countdown + <= 2 min upward-jump smoothing (clock time stays fixed)
+  const localStopEtas = useLocalTimelineEtas(
+    bus.id,
+    upcomingStops.map((s) => ({
+      key: `${s.id}-${s.sequence}`,
+      etaMinutes: isUnverified || isScheduledNotLiveGps ? null : s.etaMinutes,
+    })),
+    bus.speedKmh,
+    isNotInService || isParked || isSignalLost || isUnverified || isScheduledNotLiveGps
+  );
 
   // Map of stopId -> DOM row element for exact stop-ID scrolling & visibility tracking
   const stopElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -348,17 +393,8 @@ export function LiveRouteTimeline({
     return (
       <div className="rounded-card border border-line bg-canvas p-4 text-center">
         <p className="text-[13px] font-medium text-muted">
-          Stops unavailable
+          No stop list for this vehicle
         </p>
-        {onRetry && (
-          <button
-            type="button"
-            onClick={onRetry}
-            className="mt-2 min-h-[36px] rounded-chip border border-line bg-surface px-3 text-[12px] font-semibold text-ink hover:bg-subtle"
-          >
-            Retry
-          </button>
-        )}
       </div>
     );
   }
@@ -374,6 +410,15 @@ export function LiveRouteTimeline({
 
   return (
     <div className="relative">
+      {isScheduledNotLiveGps && (
+        <div
+          data-testid="scheduled-not-live-banner"
+          className="mb-2.5 flex items-center justify-between gap-2 rounded-card border border-line bg-subtle/70 px-3 py-2 text-[11px] font-semibold text-muted"
+        >
+          <span>Scheduled · not live GPS</span>
+          <span className="font-normal">Timetable times shown</span>
+        </div>
+      )}
       {/* Collapsed passed stops toggle row (no tick rows in default view) */}
       {passedStops.length > 0 && (
         <div className="mb-1">
@@ -439,23 +484,37 @@ export function LiveRouteTimeline({
         <div className="relative space-y-0">
           {upcomingStops.map((stop, idx) => {
             const isNextStop =
-              idx === 0 && !isNotInService && !isParked && !isUnmatched;
+              idx === 0 &&
+              !isNotInService &&
+              !isParked &&
+              !isUnverified &&
+              !isScheduledNotLiveGps;
             const isLast = idx === upcomingStops.length - 1;
             const cleanName = formatStopName(stop.name);
-            const etaMain = formatLiveEtaMainText(stop, {
+            const stopKey = `${stop.id}-${stop.sequence}`;
+            const displayedEta = localStopEtas.get(stopKey) ?? stop.etaMinutes;
+            const etaMain = formatLiveEtaMainText(displayedEta, {
               isNotInService,
               isParked,
+              isUnverified,
+              isScheduledNotLiveGps,
+              scheduledTime: stop.scheduledTime,
             });
             const scheduleSub = formatScheduleSubtext(stop, bus, {
               allowScheduledTimes,
               allowDelay,
               isNotInService,
+              isScheduledNotLiveGps,
             });
             const isEtaUnavailable =
-              isNotInService ||
+              isUnverified ||
               isParked ||
-              stop.etaMinutes === null ||
-              !Number.isFinite(stop.etaMinutes);
+              isScheduledNotLiveGps ||
+              (isNotInService && !isScheduledNotLiveGps) ||
+              displayedEta === null ||
+              !Number.isFinite(displayedEta);
+            const showRightTime =
+              isScheduledNotLiveGps ? Boolean(stop.scheduledTime) : !isNotInService;
 
             return (
               <div
@@ -495,7 +554,7 @@ export function LiveRouteTimeline({
                   )}
                 </div>
 
-                {/* Stop name + Scheduled subtext on left, Live ETA main text on right */}
+                {/* Stop name + Scheduled subtext on left, Live ETA or Timetable time on right */}
                 <div className="flex min-w-0 flex-1 items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <p
@@ -512,16 +571,18 @@ export function LiveRouteTimeline({
                     </p>
                   </div>
 
-                  {!isNotInService && (
+                  {showRightTime && (
                     <span
-                      className={`shrink-0 text-right text-[14px] font-bold leading-snug tabular-nums ${
-                        isEtaUnavailable
-                          ? "text-muted"
-                          : isSignalLost
-                            ? "text-delay"
-                            : isNextStop
-                              ? "text-live"
-                              : "text-ink"
+                      className={`num-tick shrink-0 text-right text-[14px] font-bold leading-snug tabular-nums ${
+                        isScheduledNotLiveGps
+                          ? "text-muted font-semibold text-[13px]"
+                          : isEtaUnavailable
+                            ? "text-muted"
+                            : isSignalLost
+                              ? "text-delay"
+                              : isNextStop
+                                ? "text-live"
+                                : "text-ink"
                       }`}
                     >
                       {etaMain}

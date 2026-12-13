@@ -29,8 +29,9 @@ export async function GET(
   if (isStopsEndpoint) {
     const result = await queryBusStopsTimeline(busId);
     if (!result.ok) {
+      console.error("[API /v1/buses/[id]/stops] Feed error:", result.error);
       return NextResponse.json(
-        { error: "Unable to reach live TGSRTC feed", detail: result.error },
+        { error: "Unable to reach live TGSRTC feed" },
         { status: 503, headers: { "Cache-Control": "no-store, max-age=0" } }
       );
     }
@@ -50,8 +51,9 @@ export async function GET(
 
   const result = await queryBusById(busId);
   if (!result.ok) {
+    console.error("[API /v1/buses/[id]] Feed error:", result.error);
     return NextResponse.json(
-      { error: "Unable to reach live TGSRTC feed", detail: result.error },
+      { error: "Unable to reach live TGSRTC feed" },
       { status: 503, headers: { "Cache-Control": "no-store, max-age=0" } }
     );
   }

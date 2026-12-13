@@ -15,21 +15,29 @@ export function PwaServiceWorker() {
     }
 
     if (process.env.NODE_ENV !== "production") {
-      void navigator.serviceWorker
-        .getRegistrations()
-        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
-        .catch(() => {});
-      if ("caches" in window) {
-        void caches
-          .keys()
-          .then((keys) =>
-            Promise.all(
-              keys
-                .filter((k) => k.startsWith("smartbus-shell-"))
-                .map((k) => caches.delete(k))
-            )
-          )
+      try {
+        void navigator.serviceWorker
+          .getRegistrations()
+          .then((regs) => Promise.all(regs.map((r) => r.unregister())))
           .catch(() => {});
+      } catch {
+        // Ignore SecurityError in sandboxed iframes
+      }
+      try {
+        if ("caches" in window) {
+          void caches
+            .keys()
+            .then((keys) =>
+              Promise.all(
+                keys
+                  .filter((k) => k.startsWith("smartbus-shell-"))
+                  .map((k) => caches.delete(k))
+              )
+            )
+            .catch(() => {});
+        }
+      } catch {
+        // Ignore cache access restrictions in sandboxed iframes
       }
       return;
     }
@@ -40,9 +48,13 @@ export function PwaServiceWorker() {
     const isSecure = window.location.protocol === "https:";
     if (!isLocalhost && !isSecure) return;
 
-    void navigator.serviceWorker.register("/sw.js").catch(() => {
-      // Ignore registration failure cleanly
-    });
+    try {
+      void navigator.serviceWorker.register("/sw.js").catch(() => {
+        // Ignore registration failure cleanly
+      });
+    } catch {
+      // Ignore SecurityError in sandboxed iframes
+    }
   }, []);
 
   return null;

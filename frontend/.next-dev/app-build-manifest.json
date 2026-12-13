@@ -1,20 +1,25 @@
 {
   "pages": {
-    "/api/v1/buses/nearby/route": [
+    "/api/v1/health/route": [
       "static/chunks/webpack.js",
       "static/chunks/main-app.js",
-      "static/chunks/app/api/v1/buses/nearby/route.js"
+      "static/chunks/app/api/v1/health/route.js"
     ],
-    "/api/v1/config/maps/route": [
+    "/api/v1/plan/route": [
       "static/chunks/webpack.js",
       "static/chunks/main-app.js",
-      "static/chunks/app/api/v1/config/maps/route.js"
+      "static/chunks/app/api/v1/plan/route.js"
     ],
     "/layout": [
       "static/chunks/webpack.js",
       "static/chunks/main-app.js",
       "static/css/app/layout.css",
       "static/chunks/app/layout.js"
+    ],
+    "/error": [
+      "static/chunks/webpack.js",
+      "static/chunks/main-app.js",
+      "static/chunks/app/error.js"
     ],
     "/not-found": [
       "static/chunks/webpack.js",
@@ -26,15 +31,20 @@
       "static/chunks/main-app.js",
       "static/chunks/app/page.js"
     ],
+    "/bus/[...id]/page": [
+      "static/chunks/webpack.js",
+      "static/chunks/main-app.js",
+      "static/chunks/app/bus/[...id]/page.js"
+    ],
+    "/api/v1/buses/nearby/route": [
+      "static/chunks/webpack.js",
+      "static/chunks/main-app.js",
+      "static/chunks/app/api/v1/buses/nearby/route.js"
+    ],
     "/api/v1/reports/route": [
       "static/chunks/webpack.js",
       "static/chunks/main-app.js",
       "static/chunks/app/api/v1/reports/route.js"
-    ],
-    "/api/v1/health/route": [
-      "static/chunks/webpack.js",
-      "static/chunks/main-app.js",
-      "static/chunks/app/api/v1/health/route.js"
     ]
   }
 }

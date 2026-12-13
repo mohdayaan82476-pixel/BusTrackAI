@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+
 import {
   Area,
   AreaChart,
@@ -22,7 +22,7 @@ interface SpeedDelayChartProps {
 export function CorridorSpeedDelayChart({ data }: SpeedDelayChartProps) {
   return (
     <div className="h-52 w-full">
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" minWidth={0}>
         <AreaChart
           data={data}
           margin={{ top: 8, right: 8, left: -22, bottom: 0 }}
@@ -86,7 +86,7 @@ export function CongestedRoutesBarChart({ data }: CongestedRoutesChartProps) {
 
   return (
     <div className="h-48 w-full">
-      <ResponsiveContainer width="100%" height="100%">
+      <ResponsiveContainer width="100%" height="100%" minWidth={0}>
         <BarChart
           data={data}
           margin={{ top: 8, right: 8, left: -22, bottom: 0 }}

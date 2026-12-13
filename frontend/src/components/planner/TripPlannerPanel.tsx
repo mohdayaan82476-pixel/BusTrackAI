@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   ArrowUpDown,
@@ -263,7 +263,7 @@ export function TripPlannerPanel({
             type="button"
             onClick={onClose}
             aria-label="Close planner"
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
+            className="-mr-1.5 flex h-11 w-11 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
           >
             <X className="h-4 w-4" />
           </button>
@@ -297,7 +297,7 @@ export function TripPlannerPanel({
                   onClick={onRequestMapPick}
                   title="Choose boarding point on map"
                   aria-label="Choose on map"
-                  className="ml-1 inline-flex h-8 shrink-0 items-center gap-1 rounded-chip border border-line bg-surface px-2 text-[11px] font-semibold text-ink hover:bg-subtle"
+                  className="ml-1 -my-1 -mr-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1 rounded-chip border border-line bg-surface px-2.5 text-[11px] font-semibold text-ink hover:bg-subtle"
                 >
                   <Crosshair className="h-3.5 w-3.5 text-brand" />
                   <span className="hidden sm:inline">Map</span>
@@ -473,11 +473,13 @@ export function TripPlannerPanel({
                                 <button
                                   type="button"
                                   onClick={() => void handleLegBusClick(leg)}
-                                  className="inline-flex min-h-[28px] items-center gap-1 rounded-chip px-2 py-0.5 text-[11px] font-bold text-white shadow-card hover:opacity-90 tabular-nums"
+                                  className="inline-flex min-h-[28px] max-w-full items-center gap-1 rounded-chip px-2 py-1 text-left text-[11px] font-bold leading-tight text-white shadow-card hover:opacity-90 tabular-nums"
                                   style={{ backgroundColor: legColor }}
                                 >
-                                  <Bus className="h-3 w-3" />
-                                  <span>Bus {leg.routeNumber}</span>
+                                  <Bus className="h-3 w-3 shrink-0" />
+                                  <span className="break-words whitespace-normal">
+                                    Bus {leg.routeNumber}
+                                  </span>
                                 </button>
                                 <span
                                   className={`rounded-pill border px-1.5 py-0.5 text-[10px] font-semibold ${
@@ -513,8 +515,8 @@ export function TripPlannerPanel({
                                   {formatStopName(leg.alightStopName)}
                                 </span>{" "}
                                 {nextLeg.walkBeforeMins > 0
-                                  ? `(walk ${nextLeg.walkBeforeMins}m · dep ${nextLeg.boardTimeIST})`
-                                  : `(wait ~${Math.max(3, nextLeg.waitMins)} min · dep ${nextLeg.boardTimeIST})`}
+                                  ? `(walk ${nextLeg.walkBeforeMins}m · wait ~${Math.max(3, journey.transferWaitMins)}m · dep ${nextLeg.boardTimeIST})`
+                                  : `(wait ~${Math.max(3, journey.transferWaitMins)} min · dep ${nextLeg.boardTimeIST})`}
                               </span>
                             </div>
                           )}

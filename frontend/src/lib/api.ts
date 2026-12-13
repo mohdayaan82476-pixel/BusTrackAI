@@ -23,43 +23,6 @@ export const DEFAULT_HYDERABAD_LAT = 17.385;
 export const DEFAULT_HYDERABAD_LON = 78.4867;
 export const DEFAULT_RADIUS_KM = 40;
 
-function resolveApiBaseUrl(): string {
-  const raw = (
-    process.env.NEXT_PUBLIC_API_URL?.trim() ||
-    process.env.NEXT_PUBLIC_API_BASE_URL?.trim() ||
-    ""
-  ).replace(/\/+$/, "");
-
-  if (!raw) return "";
-
-  // Ignore stale localhost:8000 / 127.0.0.1:8000 Python backend env values so
-  // client requests hit same-origin Next.js /api/v1/* handlers.
-  try {
-    const parsed = new URL(raw);
-    const isLoopback =
-      parsed.hostname === "localhost" ||
-      parsed.hostname === "127.0.0.1" ||
-      parsed.hostname === "0.0.0.0";
-    if (isLoopback && parsed.port === "8000") {
-      return "";
-    }
-    if (
-      typeof window !== "undefined" &&
-      isLoopback &&
-      window.location.hostname !== "localhost" &&
-      window.location.hostname !== "127.0.0.1"
-    ) {
-      return "";
-    }
-  } catch {
-    if (!raw.startsWith("/")) return "";
-  }
-
-  return raw;
-}
-
-export const API_BASE_URL = resolveApiBaseUrl();
-
 export function normalizeTransitText(text: string): string {
   return text
     .toLowerCase()
@@ -80,14 +43,6 @@ export function matchesTransitQuery(targetText: string, rawQuery: string): boole
   if (normTarget.includes(normQuery)) return true;
   const compQuery = compactTransitText(rawQuery);
   return compQuery.length >= 3 && compactTransitText(targetText).includes(compQuery);
-}
-
-function getWsUrl(): string {
-  const wsBase = API_BASE_URL.replace(/^http:/i, "ws:").replace(
-    /^https:/i,
-    "wss:"
-  );
-  return `${wsBase.replace(/\/$/, "")}/ws/live-buses`;
 }
 
 async function fetchWithTimeout(
@@ -114,8 +69,10 @@ export interface TransitPipelineCounts {
   scheduledInService: number;
   movingGpsOnly: number;
   parked: number;
+  unknownIdentity: number;
   unverified: number;
   outOfService: number;
+  hysteresisRetained?: number;
   afterRadius: number;
   afterServiceType: number;
   finalResponse: number;
@@ -136,12 +93,17 @@ export interface BackendHealth {
   scheduled_in_service_buses?: number;
   moving_gps_only_buses?: number;
   parked_buses?: number;
+  unknown_identity_buses?: number;
   unverified_buses?: number;
   out_of_service_buses?: number;
+  hysteresis_retained_buses?: number;
+  direction_switched_buses?: number;
+  direction_suppressed_buses?: number;
   category_counts?: {
     scheduledInService: number;
     movingGpsOnly: number;
     parked: number;
+    unknownIdentity: number;
     unverified: number;
     outOfService: number;
   };
@@ -156,6 +118,14 @@ export interface BackendHealth {
   egressBlocked?: boolean;
   gtfs_static_loaded?: boolean;
   gtfs_static_status?: "yes" | "no";
+  gtfs_static_error?: string | null;
+  gtfs_built_at?: string | null;
+  gtfs_routes_loaded?: number;
+  gtfs_stops_loaded?: number;
+  gtfs_hyderabad_stops_loaded?: number;
+  gtfs_shapes_loaded?: number;
+  gtfs_skipped_invalid_shapes?: number;
+  gtfs_route_directions_loaded?: number;
   funnel?: ActiveFilterFunnel | null;
   poll_logs?: PollLogEntry[];
 }
@@ -251,10 +221,10 @@ export function validateBusTelemetryArray(raw: unknown): {
       itemIssues.push(`occupancy unexpected value ${String(obj.occupancy)}`);
     }
 
-    if (!Array.isArray(obj.routePath)) {
+    if (obj.routePath !== undefined && !Array.isArray(obj.routePath)) {
       itemIssues.push(`routePath expected array, got ${typeof obj.routePath}`);
     }
-    if (!Array.isArray(obj.stops)) {
+    if (obj.stops !== undefined && !Array.isArray(obj.stops)) {
       itemIssues.push(`stops expected array, got ${typeof obj.stops}`);
     }
 
@@ -271,11 +241,11 @@ export function validateBusTelemetryArray(raw: unknown): {
     const vehiclePlate =
       typeof obj.vehiclePlate === "string" && obj.vehiclePlate.trim()
         ? obj.vehiclePlate.trim()
-        : id;
+        : "";
     const routeNumber =
       typeof obj.routeNumber === "string" && obj.routeNumber.trim()
         ? obj.routeNumber.trim()
-        : vehiclePlate;
+        : "";
     const etaMinutes =
       obj.etaMinutes === null
         ? null
@@ -365,6 +335,7 @@ function parsePipelineCountsHeader(
         scheduledInService: parsed.scheduledInService ?? 0,
         movingGpsOnly: parsed.movingGpsOnly ?? 0,
         parked: parsed.parked ?? 0,
+        unknownIdentity: parsed.unknownIdentity ?? 0,
         unverified: parsed.unverified ?? 0,
         outOfService: parsed.outOfService ?? 0,
         afterRadius: parsed.afterRadius ?? 0,
@@ -380,7 +351,7 @@ function parsePipelineCountsHeader(
 
 export async function fetchHealth(): Promise<BackendHealth | null> {
   try {
-    const res = await fetchWithTimeout(`${API_BASE_URL}/api/v1/health`, {}, 10000);
+    const res = await fetchWithTimeout(`/api/v1/health`, {}, 10000);
     if (res.ok) return (await res.json()) as BackendHealth;
   } catch {
     // Backend offline
@@ -432,7 +403,7 @@ export async function fetchNearbyBuses(
       params.set("include_unverified", "true");
     }
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/buses/nearby?${params.toString()}`,
+      `/api/v1/buses/nearby?${params.toString()}`,
       {},
       20000
     );
@@ -523,7 +494,7 @@ export async function fetchBusDetails(
 ): Promise<BusTelemetry | null> {
   try {
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/buses/${encodeURIComponent(busId)}`
+      `/api/v1/buses/${encodeURIComponent(busId)}`
     );
     if (res.ok) {
       return (await res.json()) as BusTelemetry;
@@ -536,26 +507,79 @@ export async function fetchBusDetails(
 }
 
 export async function fetchBusDetailsWithOutcome(busId: string): Promise<
-  | { kind: "telemetry"; bus: BusTelemetry }
-  | { kind: "missing" }
-  | { kind: "error" }
+  | {
+      kind: "telemetry";
+      bus: BusTelemetry;
+      httpStatus: number;
+      durationMs: number;
+      url: string;
+    }
+  | { kind: "missing"; httpStatus: number; durationMs: number; url: string }
+  | { kind: "error"; httpStatus: number | null; durationMs: number; url: string }
 > {
+  const url = `/api/v1/buses/${encodeURIComponent(busId)}`;
+  const t0 = Date.now();
   try {
-    const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/buses/${encodeURIComponent(busId)}`,
-      {},
-      8000
-    );
+    const res = await fetchWithTimeout(url, {}, 8000);
+    const durationMs = Date.now() - t0;
     if (res.ok) {
       const bus = (await res.json()) as BusTelemetry;
-      return { kind: "telemetry", bus };
+      return { kind: "telemetry", bus, httpStatus: res.status, durationMs, url };
     }
     if (res.status === 404) {
-      return { kind: "missing" };
+      return { kind: "missing", httpStatus: res.status, durationMs, url };
     }
-    return { kind: "error" };
+    return { kind: "error", httpStatus: res.status, durationMs, url };
   } catch {
-    return { kind: "error" };
+    return {
+      kind: "error",
+      httpStatus: null,
+      durationMs: Date.now() - t0,
+      url,
+    };
+  }
+}
+
+export async function fetchRouteLiveBuses(routeQuery: string): Promise<{
+  buses: BusTelemetry[];
+  ok: boolean;
+  httpStatus: number | null;
+  durationMs: number;
+  url: string;
+}> {
+  const url = `/api/v1/buses/search?q=${encodeURIComponent(routeQuery.trim())}&limit=25`;
+  const t0 = Date.now();
+  try {
+    const res = await fetchWithTimeout(url, {}, 8000);
+    const durationMs = Date.now() - t0;
+    if (!res.ok) {
+      return { buses: [], ok: false, httpStatus: res.status, durationMs, url };
+    }
+    const data = (await res.json()) as {
+      liveBuses?: BusTelemetry[];
+      buses?: BusTelemetry[];
+    };
+    const rawList = Array.isArray(data.liveBuses)
+      ? data.liveBuses
+      : Array.isArray(data.buses)
+        ? data.buses
+        : [];
+    const validated = validateBusTelemetryArray(rawList);
+    return {
+      buses: validated.buses,
+      ok: true,
+      httpStatus: res.status,
+      durationMs,
+      url,
+    };
+  } catch {
+    return {
+      buses: [],
+      ok: false,
+      httpStatus: null,
+      durationMs: Date.now() - t0,
+      url,
+    };
   }
 }
 
@@ -573,7 +597,7 @@ export async function fetchNearbyStops(
       limit: String(limit),
     });
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/stops/nearby?${params.toString()}`,
+      `/api/v1/stops/nearby?${params.toString()}`,
       {},
       5000
     );
@@ -591,7 +615,7 @@ export async function fetchRouteSchedule(
 ): Promise<RouteScheduleResponse | null> {
   try {
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/routes/${encodeURIComponent(routeIdOrNumber)}/schedule`,
+      `/api/v1/routes/${encodeURIComponent(routeIdOrNumber)}/schedule`,
       {},
       6000
     );
@@ -613,7 +637,7 @@ export async function submitCrowdReport(payload: {
   lng?: number;
 }): Promise<CrowdReport> {
   try {
-    const res = await fetchWithTimeout(`${API_BASE_URL}/api/v1/reports`, {
+    const res = await fetchWithTimeout(`/api/v1/reports`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -640,8 +664,8 @@ export async function submitCrowdReport(payload: {
 export async function fetchCrowdReports(busId?: string): Promise<CrowdReport[]> {
   try {
     const url = busId
-      ? `${API_BASE_URL}/api/v1/reports/${encodeURIComponent(busId)}`
-      : `${API_BASE_URL}/api/v1/reports`;
+      ? `/api/v1/reports/${encodeURIComponent(busId)}`
+      : `/api/v1/reports`;
     const res = await fetchWithTimeout(url);
     if (res.ok) {
       return (await res.json()) as CrowdReport[];
@@ -713,7 +737,7 @@ export async function queryVoiceAssistant(
 ): Promise<VoiceQueryResponse> {
   try {
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/voice/query`,
+      `/api/v1/voice/query`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -753,7 +777,7 @@ export async function searchTransit(
 
   try {
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/buses/search?q=${encodeURIComponent(trimmed)}&limit=8`,
+      `/api/v1/buses/search?q=${encodeURIComponent(trimmed)}&limit=8`,
       {},
       6500
     );
@@ -809,7 +833,7 @@ export async function fetchAnalyticsOverview(
 ): Promise<AnalyticsOverview> {
   try {
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/analytics/overview`,
+      `/api/v1/analytics/overview`,
       {},
       6000
     );
@@ -874,7 +898,7 @@ export async function fetchAnalyticsOverview(
 export async function retrainDelayModel(): Promise<RetrainResult | null> {
   try {
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/ml/retrain`,
+      `/api/v1/ml/retrain`,
       { method: "POST" },
       15000
     );
@@ -905,7 +929,7 @@ export async function fetchBusStopsTimeline(
 ): Promise<BusStopsTimelineResponse | null> {
   try {
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/buses/${encodeURIComponent(busId)}/stops`,
+      `/api/v1/buses/${encodeURIComponent(busId)}/stops`,
       {},
       6000
     );
@@ -1012,7 +1036,7 @@ export async function searchPlannerStops(
 
   try {
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/stops/search?q=${encodeURIComponent(trimmed)}&limit=8`
+      `/api/v1/stops/search?q=${encodeURIComponent(trimmed)}&limit=8`
     );
     if (res.ok) {
       return (await res.json()) as StopSuggestion[];
@@ -1055,7 +1079,7 @@ export async function planAtoBTrip(
       params.set("from_lon", String(fromLon));
     }
     const res = await fetchWithTimeout(
-      `${API_BASE_URL}/api/v1/plan?${params.toString()}`,
+      `/api/v1/plan?${params.toString()}`,
       {},
       8000
     );
@@ -1107,72 +1131,5 @@ export async function planAtoBTrip(
     directBuses: results,
     liveBuses: results,
     transferOptions: [],
-  };
-}
-
-/**
- * Subscribe to live WebSocket bus updates from FastAPI (`WS /ws/live-buses`).
- * Calls `onFallback` if WebSocket cannot connect so local simulation seamlessly takes over.
- */
-export function subscribeLiveBuses(
-  onBuses: (buses: BusTelemetry[], source: "live_tgsrtc" | "simulator") => void,
-  onConnectionChange: (connected: boolean) => void
-): () => void {
-  if (
-    typeof window === "undefined" ||
-    typeof WebSocket === "undefined" ||
-    !API_BASE_URL
-  ) {
-    onConnectionChange(false);
-    return () => {};
-  }
-
-  let closed = false;
-  let ws: WebSocket | null = null;
-
-  try {
-    ws = new WebSocket(getWsUrl());
-
-    ws.onopen = () => {
-      if (!closed) onConnectionChange(true);
-    };
-
-    ws.onmessage = (event) => {
-      if (closed) return;
-      try {
-        const msg = JSON.parse(event.data) as {
-          type?: string;
-          source?: "live_tgsrtc" | "simulator";
-          buses?: BusTelemetry[];
-        };
-        if (
-          msg.type === "live_buses" &&
-          Array.isArray(msg.buses)
-        ) {
-          onBuses(msg.buses, msg.source ?? "live_tgsrtc");
-        }
-      } catch {
-        // Ignore malformed WS frame
-      }
-    };
-
-    ws.onerror = () => {
-      if (!closed) onConnectionChange(false);
-    };
-
-    ws.onclose = () => {
-      if (!closed) onConnectionChange(false);
-    };
-  } catch {
-    onConnectionChange(false);
-  }
-
-  return () => {
-    closed = true;
-    try {
-      ws?.close();
-    } catch {
-      // Ignore close error
-    }
   };
 }

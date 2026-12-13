@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
-import { motion, PanInfo } from "framer-motion";
+import { useEffect, useRef, useState } from "react";
+import { motion, PanInfo, useReducedMotion } from "framer-motion";
 import {
   AlertCircle,
   CalendarClock,
@@ -14,6 +14,7 @@ import {
 import { BusTelemetry, ServiceFilterChip } from "@/types/transit";
 import { BusCard, BusCardSkeleton } from "./BusCard";
 import { ServiceFilterChips } from "./ServiceFilterChips";
+import { FeedCheckedFooter } from "./FeedCheckedFooter";
 import { InlineBusDetailView } from "@/components/bus/InlineBusDetailView";
 
 type SheetSnap = "peek" | "half" | "full";
@@ -49,6 +50,7 @@ interface NearbyBusesSheetProps {
   onToggleUnverified?: (show: boolean) => void;
   unverifiedCount?: number;
   isUpdatingFeed?: boolean;
+  lastFetchAtMs?: number | null;
 }
 
 const SNAP_HEIGHT: Record<SheetSnap, string> = {
@@ -84,7 +86,9 @@ export function NearbyBusesSheet({
   onToggleUnverified,
   unverifiedCount = 0,
   isUpdatingFeed = false,
+  lastFetchAtMs = null,
 }: NearbyBusesSheetProps) {
+  const prefersReducedMotion = useReducedMotion();
   const [snap, setSnap] = useState<SheetSnap>("half");
   const [debouncedCount, setDebouncedCount] = useState<number>(buses.length);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -178,6 +182,7 @@ export function NearbyBusesSheet({
           busId={detailBusId ?? undefined}
           routeIdOrNumber={detailRouteId ?? undefined}
           onBack={() => onCloseDetail?.()}
+          onSelectBus={onSelectBus}
           onRoutePathReady={onRoutePathReady}
         />
       ) : (
@@ -230,7 +235,7 @@ export function NearbyBusesSheet({
                     className="h-3.5 w-3.5 rounded border-line accent-brand"
                   />
                   <span className="whitespace-nowrap">
-                    Show unverified buses
+                    Show unverified vehicles
                     {unverifiedCount > 0 ? ` (${unverifiedCount})` : ""}
                   </span>
                 </label>
@@ -300,7 +305,7 @@ export function NearbyBusesSheet({
                       onClick={() => onToggleUnverified(true)}
                       className="inline-flex min-h-[44px] items-center gap-1.5 rounded-card border border-line bg-surface px-3.5 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
                     >
-                      <span>Show unverified buses ({unverifiedCount})</span>
+                      <span>Show unverified vehicles ({unverifiedCount})</span>
                     </button>
                   )}
                   {onToggleOutOfService && !showOutOfService && outOfServiceCount > 0 && (
@@ -346,19 +351,37 @@ export function NearbyBusesSheet({
               </div>
             ) : (
               buses.map((bus) => (
-                <BusCard
+                <motion.div
                   key={bus.id}
-                  bus={bus}
-                  selected={selectedBusId === bus.id}
-                  onClick={() => {
-                    if (listRef.current) {
-                      savedScrollRef.current = listRef.current.scrollTop;
-                    }
-                    onSelectBus(bus);
+                  layout="position"
+                  initial={prefersReducedMotion ? false : { opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  transition={{
+                    duration: prefersReducedMotion ? 0 : 0.24,
+                    ease: "easeOut",
                   }}
-                />
+                >
+                  <BusCard
+                    bus={bus}
+                    selected={selectedBusId === bus.id}
+                    lastFetchAtMs={lastFetchAtMs}
+                    feedError={feedError}
+                    onClick={() => {
+                      if (listRef.current) {
+                        savedScrollRef.current = listRef.current.scrollTop;
+                      }
+                      onSelectBus(bus);
+                    }}
+                  />
+                </motion.div>
               ))
             )}
+          </div>
+          <div className="-mx-4 -mb-2 mt-1">
+            <FeedCheckedFooter
+              lastFetchAtMs={lastFetchAtMs}
+              isUpdatingFeed={isUpdatingFeed}
+            />
           </div>
         </div>
       )}

@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+
 import { ServiceFilterChip } from "@/types/transit";
 
 interface ServiceFilterChipsProps {

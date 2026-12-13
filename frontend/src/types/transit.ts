@@ -14,6 +14,7 @@ export type BusVerificationCategory =
   | "scheduled_in_service"
   | "moving_gps_only"
   | "parked"
+  | "unknown_identity"
   | "unverified"
   | "out_of_service";
 
@@ -22,11 +23,63 @@ export type TripMatchType =
   | "exact_trip_id_start_time"
   | "unmatched";
 
+export type BusDirectionStatus = "normal" | "switched" | "suppressed";
+
 export interface VehiclePingSample {
   tsUnix: number;
   lat: number;
   lng: number;
   speedKmh: number;
+  /** Unix ms when our server first observed this ping timestamp. */
+  serverSeenAtMs?: number;
+}
+
+export interface PingLatencyRecord {
+  pingTsMs: number;
+  serverSeenAtMs: number | null;
+  clientReceivedAtMs: number | null;
+  mapDrawnAtMs: number | null;
+  feedToServerSec: number | null;
+  serverToClientSec: number | null;
+  clientToMapSec: number | null;
+  totalSec: number | null;
+}
+
+export interface RawFeedEntitySnapshot {
+  vehicleId: string | null;
+  vehicleLabel: string | null;
+  licensePlate: string | null;
+  tripId: string | null;
+  routeId: string | null;
+  startTime: string | null;
+  startDate: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  bearing: number | null;
+  speedMps: number | null;
+  speedKmh: number | null;
+  timestampUnix: number | null;
+  timestampIST: string | null;
+  displayedName: string;
+  displayedNameSource: string;
+  plateDisplay: string;
+  plateSource: "vehicle.license_plate" | "vehicle.label" | "none";
+}
+
+export interface UnknownIdentitySample {
+  vehicleId: string | null;
+  vehicleLabel: string | null;
+  licensePlate: string | null;
+  tripId: string | null;
+  routeId: string | null;
+  startTime: string | null;
+  startDate: string | null;
+  lat: number;
+  lng: number;
+  speedMps: number | null;
+  speedKmh: number;
+  timestampUnix: number | null;
+  timestampIST: string | null;
 }
 
 export interface BusDiagnostics {
@@ -51,6 +104,7 @@ export interface BusDiagnostics {
   busMedianPingIntervalSec: number | null;
   fleetMedianPingIntervalSec: number;
   liveThresholdSec: number;
+  rawFeedEntity?: RawFeedEntitySnapshot;
 }
 
 export type ServiceType = "pushpak" | "express" | "ordinary";
@@ -98,6 +152,9 @@ export interface BusTelemetry {
   statusLabel: string;
   severity: BusStatusSeverity;
   nextStop: string;
+  /** Nearest static GTFS stop ONLY when within 300 m of the vehicle's last GPS position; otherwise null. */
+  nearestStopName?: string | null;
+  nearestStopDistanceM?: number | null;
   occupancy: "Low" | "Moderate" | "Crowded";
   vehiclePlate: string;
   routePath: LatLng[];
@@ -112,7 +169,17 @@ export interface BusTelemetry {
   hasTripUpdate?: boolean;
   tripId?: string | null;
   routeId?: string | null;
+  directionId?: 0 | 1 | null;
+  shapeId?: string | null;
+  /** True when the bus has a validated GTFS route shape (kept even in slim nearby summaries). */
+  hasShape?: boolean;
+  /** Direction validation outcome for matched trips: normal, switched to sibling shape, or projection suppressed. */
+  directionStatus?: BusDirectionStatus;
+  /** When true, projection/snapping/next-stop/ETA/trail-projection are suppressed across all views. */
+  projectionSuppressed?: boolean;
   serverTimestampMs?: number | null;
+  /** Unix ms when the server first saw this vehicle's latest GPS ping timestamp. */
+  serverFirstSeenPingMs?: number | null;
   lifecycleState?: BusLifecycleState;
   serviceStatus?: BusServiceStatus;
   statusNote?: string | null;
@@ -132,6 +199,10 @@ export interface BusTelemetry {
   pingSpan10mSec?: number | null;
   activeReason?: string | null;
   diagnostics?: BusDiagnostics;
+  displayedName?: string;
+  displayedNameSource?: string;
+  plateDisplay?: string;
+  plateSource?: "vehicle.license_plate" | "vehicle.label" | "none";
   tripCompleted?: boolean;
   actualDelayMins?: number | null;
   mlPredictedDelayMins?: number;
@@ -144,6 +215,7 @@ export interface BusCategoryCounts {
   scheduledInService: number;
   movingGpsOnly: number;
   parked: number;
+  unknownIdentity: number;
   unverified: number;
   outOfService: number;
 }
@@ -201,6 +273,9 @@ export interface ActiveFilterFunnel {
   rawFeed: number;
   afterHyderabad: number;
   afterActive: number;
+  hysteresisRetained: number;
+  directionSwitchedCount: number;
+  directionSuppressedCount: number;
   categoryCounts: BusCategoryCounts;
   noTripIdInVp: number;
   tripIdMissingInTu: number;
@@ -211,6 +286,7 @@ export interface ActiveFilterFunnel {
   outOfServiceEnded: number;
   gpsOnlyBreakdown: GpsOnlyBreakdownReport;
   gpsOnlySamples: GpsOnlySampleBus[];
+  unknownIdentitySamples: UnknownIdentitySample[];
   failedSamples: FailedBusSample[];
 }
 
@@ -240,8 +316,10 @@ export interface PollLogEntry {
     scheduledInService: number;
     movingGpsOnly: number;
     parked: number;
+    unknownIdentity: number;
     unverified: number;
     outOfService: number;
+    hysteresisRetained: number;
     finalAfterHysteresis: number;
   };
 }

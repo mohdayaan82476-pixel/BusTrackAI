@@ -55,22 +55,47 @@ export async function GET(request: NextRequest) {
     ? (serviceTypeRaw as ServiceType)
     : undefined;
 
-  const result = await queryNearbyBuses({
-    lat,
-    lon,
-    radiusKm,
-    limit,
-    serviceType,
-    includeOutOfService,
-    includeUnverified,
-  });
+  try {
+    const result = await queryNearbyBuses({
+      lat,
+      lon,
+      radiusKm,
+      limit,
+      serviceType,
+      includeOutOfService,
+      includeUnverified,
+    });
 
-  if (!result.ok) {
+    if (!result.ok) {
+      console.error("[API /v1/buses/nearby] Feed error:", result.error);
+      return NextResponse.json(
+        {
+          error: "Unable to reach live transit feed",
+          egressBlocked: result.egressBlocked,
+          stale: false,
+        },
+        {
+          status: 503,
+          headers: { "Cache-Control": "no-store, max-age=0" },
+        }
+      );
+    }
+
+    return NextResponse.json(result.buses, {
+      headers: {
+        "Cache-Control": "no-store, max-age=0",
+        "X-Transit-Pipeline-Counts": JSON.stringify(result.counts),
+        ...(result.stale ? { "X-Transit-Stale": "true" } : {}),
+      },
+    });
+  } catch (err) {
+    console.error(
+      "[API /v1/buses/nearby] Unhandled error:",
+      err instanceof Error ? err.message : String(err)
+    );
     return NextResponse.json(
       {
-        error: "Unable to reach live transit feed",
-        detail: result.error,
-        egressBlocked: result.egressBlocked,
+        error: "Unable to query live buses",
         stale: false,
       },
       {
@@ -79,12 +104,4 @@ export async function GET(request: NextRequest) {
       }
     );
   }
-
-  return NextResponse.json(result.buses, {
-    headers: {
-      "Cache-Control": "no-store, max-age=0",
-      "X-Transit-Pipeline-Counts": JSON.stringify(result.counts),
-      ...(result.stale ? { "X-Transit-Stale": "true" } : {}),
-    },
-  });
 }

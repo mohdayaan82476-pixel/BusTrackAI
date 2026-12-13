@@ -1,6 +1,12 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
@@ -19,7 +25,11 @@ import {
   Volume2,
 } from "lucide-react";
 import { useTransit } from "@/context/TransitContext";
-import { fetchHealth, type BackendHealth } from "@/lib/api";
+import {
+  fetchBusDetailsWithOutcome,
+  fetchHealth,
+  type BackendHealth,
+} from "@/lib/api";
 import {
   classifyTransitCategory,
   formatRouteTitle,
@@ -27,6 +37,20 @@ import {
 } from "@/lib/formatTransit";
 import { BusCard } from "@/components/home/BusCard";
 import { TripPlannerPanel } from "@/components/planner/TripPlannerPanel";
+import {
+  getLatencyStoreVersion,
+  getVehicleLatencyRecords,
+  subscribeLatencyStore,
+} from "@/lib/liveLatency";
+import {
+  getLivePollingDiagnosticsSnapshot,
+  subscribeLivePollingDiagnostics,
+} from "@/lib/livePolling";
+import { useSharedNow1s } from "@/lib/liveClock";
+import {
+  isUnverifiedVehicleCategory,
+  NO_PLATE_REPORTED,
+} from "@/lib/transitPlausibility";
 import { BusTelemetry, VoiceLanguage } from "@/types/transit";
 
 function getSeverityBadge(bus: BusTelemetry) {
@@ -52,18 +76,11 @@ function getSeverityBadge(bus: BusTelemetry) {
       label: "Parked",
     };
   }
-  if (bus.verificationCategory === "unverified") {
+  if (isUnverifiedVehicleCategory(bus.verificationCategory)) {
     return {
-      text: "text-delay",
+      text: "text-muted",
       bg: "bg-subtle border-line",
       label: "Unverified",
-    };
-  }
-  if (bus.verificationCategory === "moving_gps_only") {
-    return {
-      text: "text-live",
-      bg: "bg-subtle border-line",
-      label: "Moving (GPS only)",
     };
   }
   if (bus.serviceStatus === "signal_lost" || bus.lifecycleState === "signal_lost") {
@@ -154,7 +171,7 @@ export function RoutesTabView() {
           return showOutOfService;
         }
         if (
-          b.verificationCategory === "unverified" ||
+          isUnverifiedVehicleCategory(b.verificationCategory) ||
           b.verificationCategory === "parked" ||
           b.isParked ||
           b.serviceStatus === "parked"
@@ -244,14 +261,28 @@ export function RoutesTabView() {
             <div className="space-y-2">
               {filtered.map((bus) => {
                 const routeLabel =
-                  (bus.routeNumber || bus.routeName || bus.id || "BUS").trim() ||
-                  "BUS";
+                  (
+                    bus.displayedName ||
+                    bus.routeNumber ||
+                    bus.vehiclePlate ||
+                    (bus.id ? `ID ${bus.id}` : "ID")
+                  ).trim() || "ID";
+                const plateLabel =
+                  bus.plateDisplay?.trim() ||
+                  bus.vehiclePlate?.trim() ||
+                  NO_PLATE_REPORTED;
                 const { title } = formatRouteTitle(
                   bus.routeName,
                   bus.origin,
                   bus.destination
                 );
                 const badge = getSeverityBadge(bus);
+                const isMutedVehicle =
+                  isUnverifiedVehicleCategory(bus.verificationCategory) ||
+                  bus.verificationCategory === "parked" ||
+                  bus.verificationCategory === "out_of_service" ||
+                  bus.isOutOfService ||
+                  bus.isParked;
 
                 return (
                   <button
@@ -266,15 +297,29 @@ export function RoutesTabView() {
                   >
                     <div className="flex w-full items-start justify-between gap-2.5">
                       <div className="flex min-w-0 items-start gap-2.5">
-                        <span className="flex h-8 w-[56px] shrink-0 items-center justify-center rounded-chip bg-brand px-1.5 text-[14px] font-bold text-white tabular-nums">
-                          <span className="truncate">{routeLabel}</span>
+                        <span
+                          className={`inline-flex min-h-8 min-w-[56px] max-w-[136px] shrink-0 items-center justify-center rounded-chip px-2 py-1 text-center font-bold leading-[1.15] tabular-nums ${
+                            isMutedVehicle
+                              ? "border border-line bg-subtle text-muted"
+                              : "bg-brand text-white"
+                          } ${
+                            routeLabel.length > 8
+                              ? "text-[11px]"
+                              : routeLabel.length > 5
+                                ? "text-[12px]"
+                                : "text-[13px]"
+                          }`}
+                        >
+                          <span className="break-words whitespace-normal">
+                            {routeLabel}
+                          </span>
                         </span>
                         <div className="min-w-0">
                           <div className="max-h-[38px] overflow-hidden break-words text-[14px] font-semibold leading-[19px] text-ink">
                             {title}
                           </div>
                           <div className="truncate text-[12px] text-muted">
-                            {formatStopName(bus.corridor)}
+                            {plateLabel} · {formatStopName(bus.corridor)}
                           </div>
                         </div>
                       </div>
@@ -299,15 +344,13 @@ export function RoutesTabView() {
                           <span className="truncate">
                             {bus.activeReason || "Parked / not moving"}
                           </span>
-                        ) : bus.verificationCategory === "unverified" ? (
+                        ) : isUnverifiedVehicleCategory(bus.verificationCategory) ? (
                           <span className="truncate">
-                            Unverified · {bus.activeReason || `${Math.round(bus.speedKmh)} km/h`}
-                          </span>
-                        ) : bus.verificationCategory === "moving_gps_only" ||
-                          bus.scheduleUnavailable ||
-                          bus.tripMatchMethod === "unmatched" ? (
-                          <span className="truncate">
-                            Moving (GPS only) · {Math.round(bus.speedKmh)} km/h
+                            Unverified ·{" "}
+                            {bus.verificationCategory === "unknown_identity"
+                              ? "Unknown identity (no trip, route, or plate)"
+                              : bus.activeReason ||
+                                `${Math.round(bus.speedKmh)} km/h`}
                           </span>
                         ) : bus.nextStop?.trim() ? (
                           <>
@@ -393,9 +436,11 @@ export function FavoritesTabView() {
                 onClick={() => toggleFavorite(bus.id)}
                 title="Remove from saved"
                 aria-label={`Remove route ${bus.routeNumber} from saved`}
-                className="absolute right-3 top-2.5 flex h-9 w-9 items-center justify-center rounded-full bg-subtle text-brand transition-colors hover:bg-brand-tint"
+                className="group absolute right-1.5 top-1.5 flex h-11 w-11 items-center justify-center rounded-full text-brand transition-colors"
               >
-                <Heart className="h-4 w-4 fill-current" />
+                <span className="flex h-9 w-9 items-center justify-center rounded-full bg-subtle transition-colors group-hover:bg-brand-tint">
+                  <Heart className="h-4 w-4 fill-current" />
+                </span>
               </button>
             </div>
           ))}
@@ -436,8 +481,15 @@ export function SettingsTabView({
   const [health, setHealth] = useState<BackendHealth | null>(null);
   const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [manualInspectBusId, setManualInspectBusId] = useState<string>("");
+  const [hydratedInspectedBus, setHydratedInspectedBus] =
+    useState<BusTelemetry | null>(null);
+  const latencyVersion = useSyncExternalStore(
+    subscribeLatencyStore,
+    getLatencyStoreVersion,
+    () => 0
+  );
 
-  const inspectedBus = useMemo(() => {
+  const baseInspectedBus = useMemo(() => {
     if (manualInspectBusId) {
       const found = getBusById(manualInspectBusId);
       if (found) return found;
@@ -448,6 +500,39 @@ export function SettingsTabView({
     }
     return buses[0] ?? null;
   }, [manualInspectBusId, selectedBusId, getBusById, buses]);
+
+  // Hydrate full bus details (`rawFeedEntity`, `routePath`, `stops`) on demand for the inspector
+  useEffect(() => {
+    if (!baseInspectedBus?.id) {
+      setHydratedInspectedBus(null);
+      return;
+    }
+    if (baseInspectedBus.diagnostics?.rawFeedEntity) {
+      setHydratedInspectedBus(baseInspectedBus);
+      return;
+    }
+    let cancelled = false;
+    void fetchBusDetailsWithOutcome(baseInspectedBus.id).then((outcome) => {
+      if (cancelled) return;
+      if (outcome.kind === "telemetry") {
+        setHydratedInspectedBus(outcome.bus);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [baseInspectedBus]);
+
+  const inspectedBus =
+    hydratedInspectedBus && hydratedInspectedBus.id === baseInspectedBus?.id
+      ? hydratedInspectedBus
+      : baseInspectedBus;
+
+  const inspectedLatencyRows = useMemo(() => {
+    void latencyVersion;
+    if (!inspectedBus?.id) return [];
+    return getVehicleLatencyRecords(inspectedBus.id);
+  }, [inspectedBus?.id, latencyVersion]);
 
   const loadHealth = useCallback(async () => {
     const h = await fetchHealth();
@@ -472,10 +557,9 @@ export function SettingsTabView({
     let pushpak = 0;
     let intercity = 0;
     for (const b of buses) {
-      // Strictly count ONLY Scheduled in service + Moving (GPS only)
+      // Strictly count ONLY verified Scheduled (exact trip + route match) buses
       const isVerified = b.verificationCategory
-        ? b.verificationCategory === "scheduled_in_service" ||
-          b.verificationCategory === "moving_gps_only"
+        ? b.verificationCategory === "scheduled_in_service"
         : !b.isOutOfService &&
           b.serviceStatus !== "not_in_service" &&
           !b.isParked &&
@@ -506,6 +590,24 @@ export function SettingsTabView({
 
   const alertCount = reports.length + notifiedBusIds.length;
   const catCounts = health?.category_counts ?? health?.funnel?.categoryCounts ?? null;
+  const livePollingDiag = useSyncExternalStore(
+    subscribeLivePollingDiagnostics,
+    getLivePollingDiagnosticsSnapshot,
+    getLivePollingDiagnosticsSnapshot
+  );
+  const now1sMs = useSharedNow1s();
+  const livePollingViewLabel =
+    livePollingDiag.activeView === "live_bus"
+      ? "Live bus"
+      : livePollingDiag.activeView === "route"
+        ? "Route"
+        : livePollingDiag.activeView === "scheduled"
+          ? "Scheduled"
+          : "Nearby";
+  const lastCheckedSec =
+    livePollingDiag.lastSuccessAtMs !== null
+      ? Math.max(0, Math.floor((now1sMs - livePollingDiag.lastSuccessAtMs) / 1000))
+      : null;
 
   return (
     <div className="thin-scrollbar flex-1 overflow-y-auto px-4 py-4">
@@ -543,6 +645,119 @@ export function SettingsTabView({
             </button>
           </div>
 
+          {/* Live polling diagnostics panel (open view, timer, interval, backoff, visibility, last 10 fetches) */}
+          <div
+            data-testid="live-polling-panel"
+            className="mb-3 rounded-card border border-line bg-canvas p-2.5 text-[11px] tabular-nums"
+          >
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-[12px] font-semibold text-ink">
+                Live polling
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-pill border px-2 py-0.5 text-[10px] font-semibold ${
+                  livePollingDiag.timerRunning
+                    ? "border-live/30 bg-live/10 text-live"
+                    : "border-line bg-subtle text-muted"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    livePollingDiag.timerRunning ? "bg-live" : "bg-muted"
+                  }`}
+                />
+                <span>
+                  {livePollingDiag.timerRunning ? "Timer running" : "Timer stopped"}
+                </span>
+              </span>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted">Open view</span>
+                <span className="truncate font-semibold text-ink">
+                  {livePollingViewLabel} · {livePollingDiag.activeTargetLabel}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted">Poll interval / backoff</span>
+                <span className="font-mono font-semibold text-ink">
+                  {Math.round(livePollingDiag.intervalMs / 1000)}s /{" "}
+                  {Math.round(livePollingDiag.backoffDelayMs / 1000)}s backoff
+                  {livePollingDiag.consecutiveErrors > 0
+                    ? ` (${livePollingDiag.consecutiveErrors} err)`
+                    : ""}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted">document.visibilityState</span>
+                <span className="font-mono font-semibold text-ink">
+                  {livePollingDiag.visibilityState}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted">Feed checked</span>
+                <span className="font-mono font-semibold text-ink">
+                  {lastCheckedSec !== null ? `${lastCheckedSec}s ago` : "—"}
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-2">
+              <div className="mb-1 text-[10px] font-semibold text-muted">
+                Last {livePollingDiag.last10Fetches.length} client fetches (max 10)
+              </div>
+              {livePollingDiag.last10Fetches.length === 0 ? (
+                <p className="text-[10px] text-muted">
+                  Waiting for first poll…
+                </p>
+              ) : (
+                <div className="thin-scrollbar max-h-44 overflow-x-auto overflow-y-auto rounded border border-line bg-surface">
+                  <table className="w-full min-w-[380px] border-collapse text-left font-mono text-[10px] tabular-nums">
+                    <thead className="sticky top-0 bg-subtle text-muted">
+                      <tr className="border-b border-line">
+                        <th className="px-1.5 py-1 font-semibold">Time (IST)</th>
+                        <th className="px-1.5 py-1 font-semibold">HTTP</th>
+                        <th className="px-1.5 py-1 font-semibold">Newest ping</th>
+                        <th className="px-1.5 py-1 font-semibold">Decision / Rule</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {livePollingDiag.last10Fetches.map((f) => (
+                        <tr
+                          key={f.id}
+                          className="border-b border-line/50 last:border-b-0"
+                        >
+                          <td className="px-1.5 py-1 text-ink whitespace-nowrap">
+                            {f.fetchedAtIST}
+                          </td>
+                          <td className="px-1.5 py-1 text-ink whitespace-nowrap">
+                            {f.httpStatus ?? "ERR"}
+                          </td>
+                          <td className="px-1.5 py-1 text-ink whitespace-nowrap">
+                            {f.newestPingIST ?? "—"} ({f.busCountForScope})
+                          </td>
+                          <td
+                            className={`px-1.5 py-1 whitespace-nowrap ${
+                              f.accepted
+                                ? "font-semibold text-live"
+                                : "font-semibold text-heavy"
+                            }`}
+                            title={f.discardReason ?? undefined}
+                          >
+                            {f.accepted
+                              ? "Accepted"
+                              : `Discarded: ${f.discardReason ?? "rejected"}`}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+
           <div className="space-y-1.5 text-[12px] tabular-nums">
             <div className="flex items-center justify-between gap-2">
               <span className="text-muted">Buses in feed (raw)</span>
@@ -559,10 +774,12 @@ export function SettingsTabView({
               </span>
             </div>
 
-            {/* 5 strictly separated status categories — never mixed into one in-service count */}
+            {/* Strictly separated Hyderabad vehicle classifications */}
             <div className="space-y-1 border-t border-line pt-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-live">Scheduled in service</span>
+                <span className="font-medium text-live">
+                  Scheduled (exact trip + route)
+                </span>
                 <span className="font-bold text-ink">
                   {catCounts?.scheduledInService ??
                     pipelineCounts?.scheduledInService ??
@@ -571,8 +788,8 @@ export function SettingsTabView({
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-live">Moving (GPS only)</span>
-                <span className="font-bold text-ink">
+                <span className="text-muted">Moving GPS-only (hidden by default)</span>
+                <span className="font-semibold text-ink">
                   {catCounts?.movingGpsOnly ??
                     pipelineCounts?.movingGpsOnly ??
                     health?.moving_gps_only_buses ??
@@ -589,7 +806,18 @@ export function SettingsTabView({
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-delay">Unverified</span>
+                <span className="text-muted">
+                  Unknown identity (no trip/route/plate/label)
+                </span>
+                <span className="font-semibold text-ink">
+                  {catCounts?.unknownIdentity ??
+                    pipelineCounts?.unknownIdentity ??
+                    health?.unknown_identity_buses ??
+                    "—"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted">Unverified (GPS-only)</span>
                 <span className="font-semibold text-ink">
                   {catCounts?.unverified ??
                     pipelineCounts?.unverified ??
@@ -606,11 +834,36 @@ export function SettingsTabView({
                     "—"}
                 </span>
               </div>
+              <div className="flex items-center justify-between gap-2 border-t border-line/60 pt-1">
+                <span className="text-muted">
+                  Hysteresis-retained (separate)
+                </span>
+                <span className="font-semibold text-ink">
+                  {health?.hysteresis_retained_buses ??
+                    health?.funnel?.hysteresisRetained ??
+                    pipelineCounts?.hysteresisRetained ??
+                    0}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted">
+                  Direction switched / suppressed
+                </span>
+                <span className="font-semibold text-ink">
+                  {health?.direction_switched_buses ??
+                    health?.funnel?.directionSwitchedCount ??
+                    0}{" "}
+                  /{" "}
+                  {health?.direction_suppressed_buses ??
+                    health?.funnel?.directionSuppressedCount ??
+                    0}
+                </span>
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-2 border-t border-line pt-1.5">
               <span className="text-muted">
-                Tabs (City / Airport / Intercity · Sched+Mov)
+                Tabs (City / Airport / Intercity · Scheduled)
               </span>
               <span className="font-semibold text-ink">
                 {uiCategoryCounts.city} / {uiCategoryCounts.pushpak} /{" "}
@@ -635,7 +888,30 @@ export function SettingsTabView({
             <div className="flex items-center justify-between gap-2">
               <span className="text-muted">Static GTFS loaded</span>
               <span className="font-semibold text-ink">
-                {health ? (health.gtfs_static_loaded ? "Yes" : "No") : "—"}
+                {health ? (health.gtfs_static_loaded ? "Yes (build-time)" : "No") : "—"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted">GTFS data build date</span>
+              <span className="font-mono font-semibold text-ink">
+                {health?.gtfs_built_at
+                  ? new Date(health.gtfs_built_at).toLocaleString("en-IN", {
+                      day: "2-digit",
+                      month: "short",
+                      year: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      hour12: true,
+                    })
+                  : "—"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted">Static GTFS (routes / stops / shapes)</span>
+              <span className="font-mono font-semibold text-ink">
+                {health?.gtfs_routes_loaded !== undefined
+                  ? `${health.gtfs_routes_loaded.toLocaleString()} / ${(health.gtfs_stops_loaded ?? 0).toLocaleString()} / ${(health.gtfs_shapes_loaded ?? 0).toLocaleString()}`
+                  : "—"}
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
@@ -868,6 +1144,70 @@ export function SettingsTabView({
                     </div>
                   </div>
                 )}
+
+              {/* 10 Sample "Unknown identity" Vehicles Table (raw vehicle_positions.pb fields) */}
+              <div className="mt-3 border-t border-line pt-2.5">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-ink">
+                    10 sample &ldquo;Unknown identity&rdquo; vehicles (raw fields)
+                  </span>
+                  <span className="text-[10px] text-muted tabular-nums">
+                    Total: {catCounts?.unknownIdentity ?? health?.unknown_identity_buses ?? 0}
+                  </span>
+                </div>
+                {health.funnel.unknownIdentitySamples &&
+                health.funnel.unknownIdentitySamples.length > 0 ? (
+                  <div className="thin-scrollbar max-h-56 overflow-x-auto overflow-y-auto rounded-card border border-line bg-canvas">
+                    <table className="w-full min-w-[520px] border-collapse text-left font-mono text-[10px] tabular-nums">
+                      <thead className="sticky top-0 bg-subtle text-muted">
+                        <tr className="border-b border-line">
+                          <th className="px-2 py-1 font-semibold">vehicle.id</th>
+                          <th className="px-2 py-1 font-semibold">label</th>
+                          <th className="px-2 py-1 font-semibold">plate</th>
+                          <th className="px-2 py-1 font-semibold">trip / route</th>
+                          <th className="px-2 py-1 font-semibold">position</th>
+                          <th className="px-2 py-1 font-semibold">speed</th>
+                          <th className="px-2 py-1 font-semibold">timestamp</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {health.funnel.unknownIdentitySamples.slice(0, 10).map((u, idx) => (
+                          <tr
+                            key={`${u.vehicleId ?? "null"}-${idx}`}
+                            className="border-b border-line/50 last:border-b-0"
+                          >
+                            <td className="px-2 py-1 font-semibold text-ink whitespace-nowrap">
+                              {u.vehicleId ?? "—"}
+                            </td>
+                            <td className="px-2 py-1 text-muted whitespace-nowrap">
+                              {u.vehicleLabel ?? "—"}
+                            </td>
+                            <td className="px-2 py-1 text-muted whitespace-nowrap">
+                              {u.licensePlate ?? "—"}
+                            </td>
+                            <td className="px-2 py-1 text-muted whitespace-nowrap">
+                              {u.tripId ?? "—"} / {u.routeId ?? "—"}
+                            </td>
+                            <td className="px-2 py-1 text-ink whitespace-nowrap">
+                              {u.lat.toFixed(4)}, {u.lng.toFixed(4)}
+                            </td>
+                            <td className="px-2 py-1 text-ink whitespace-nowrap">
+                              {u.speedMps !== null ? `${u.speedMps}m/s` : `${u.speedKmh}km/h`}
+                            </td>
+                            <td className="px-2 py-1 text-muted whitespace-nowrap">
+                              {u.timestampIST ?? u.timestampUnix ?? "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="rounded-card border border-line bg-canvas px-2.5 py-2 text-[11px] text-muted">
+                    0 vehicles with unknown identity (no trip, no route, and no license_plate or label) in current Hyderabad feed.
+                  </p>
+                )}
+              </div>
             </div>
           )}
 
@@ -1018,29 +1358,123 @@ export function SettingsTabView({
             ) : (
               (() => {
                 const d = inspectedBus.diagnostics;
+                const raw = d?.rawFeedEntity;
                 const pings = d?.lastPings ?? [];
                 const speedHistory = pings.map((p) => `${Math.round(p.speedKmh)}`);
+                const fmtRaw = (val: string | number | null | undefined) =>
+                  val === null || val === undefined || val === "" ? "(empty)" : String(val);
                 return (
                   <div className="space-y-1 rounded-card border border-line bg-canvas p-2.5 text-[11px] tabular-nums">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-muted">Vehicle ID</span>
-                      <span className="font-mono font-semibold text-ink">
-                        {d?.vehicleId ?? inspectedBus.id}
-                      </span>
+                    {/* Raw feed entity section (exact fields from vehicle_positions.pb) */}
+                    <div className="mb-1.5 rounded border border-line bg-surface p-2">
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-ink">
+                          Raw feed entity (vehicle_positions.pb)
+                        </span>
+                        <span className="rounded-pill border border-line bg-subtle px-1.5 py-0.5 text-[10px] font-semibold text-muted">
+                          {inspectedBus.verificationCategory ?? "unknown"}
+                        </span>
+                      </div>
+                      <div className="space-y-0.5 font-mono text-[10px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">vehicle.id</span>
+                          <span className="font-semibold text-ink">
+                            {fmtRaw(raw?.vehicleId ?? d?.vehicleId ?? inspectedBus.id)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">vehicle.label</span>
+                          <span className="text-ink">
+                            {fmtRaw(raw?.vehicleLabel)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">vehicle.license_plate</span>
+                          <span className="text-ink">
+                            {fmtRaw(raw?.licensePlate)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">trip.trip_id</span>
+                          <span className="text-ink">
+                            {fmtRaw(raw?.tripId ?? d?.tripId ?? inspectedBus.tripId)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">trip.route_id</span>
+                          <span className="text-ink">
+                            {fmtRaw(raw?.routeId ?? d?.routeId ?? inspectedBus.routeId)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">trip.start_time</span>
+                          <span className="text-ink">
+                            {fmtRaw(raw?.startTime ?? d?.startTime)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">trip.start_date</span>
+                          <span className="text-ink">
+                            {fmtRaw(raw?.startDate ?? d?.startDate)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">position</span>
+                          <span className="text-ink">
+                            {(raw?.latitude ?? inspectedBus.lat).toFixed(5)},{" "}
+                            {(raw?.longitude ?? inspectedBus.lng).toFixed(5)}
+                            {raw?.bearing != null ? ` (${raw.bearing}°)` : ""}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">speed</span>
+                          <span className="text-ink">
+                            {raw?.speedMps != null ? `${raw.speedMps} m/s · ` : ""}
+                            {Math.round(raw?.speedKmh ?? inspectedBus.speedKmh)} km/h
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-muted">timestamp</span>
+                          <span className="text-ink">
+                            {raw?.timestampUnix != null
+                              ? `${raw.timestampUnix}${raw.timestampIST ? ` (${raw.timestampIST})` : ""}`
+                              : inspectedBus.gpsUpdatedAt
+                                ? `${inspectedBus.gpsUpdatedAt} (${formatPingTimeIST(inspectedBus.gpsUpdatedAt)})`
+                                : "(empty)"}
+                          </span>
+                        </div>
+                        <div className="mt-1 border-t border-line pt-1 font-sans">
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="shrink-0 text-muted">Displayed name</span>
+                            <span className="text-right font-mono font-semibold text-ink">
+                              {raw?.displayedName ??
+                                inspectedBus.displayedName ??
+                                inspectedBus.routeNumber}
+                            </span>
+                          </div>
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="shrink-0 text-muted">Why</span>
+                            <span className="text-right text-ink">
+                              {raw?.displayedNameSource ??
+                                inspectedBus.displayedNameSource ??
+                                "Resolved from vehicle/route metadata"}
+                            </span>
+                          </div>
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="shrink-0 text-muted">Plate shown</span>
+                            <span className="text-right font-mono text-ink">
+                              {raw?.plateDisplay ??
+                                inspectedBus.plateDisplay ??
+                                (inspectedBus.vehiclePlate || NO_PLATE_REPORTED)}{" "}
+                              <span className="font-sans text-muted">
+                                ({raw?.plateSource ?? inspectedBus.plateSource ?? "none"})
+                              </span>
+                            </span>
+                          </div>
+                        </div>
+                      </div>
                     </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-muted">Route ID / Trip ID</span>
-                      <span className="truncate font-mono text-ink">
-                        {d?.routeId ?? inspectedBus.routeId ?? "—"} /{" "}
-                        {d?.tripId ?? inspectedBus.tripId ?? "—"}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-muted">Start date / time</span>
-                      <span className="font-mono text-ink">
-                        {d?.startDate ?? "—"} · {d?.startTime ?? "—"}
-                      </span>
-                    </div>
+
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-muted">Static trip match</span>
                       <span className="font-semibold text-ink">
@@ -1116,6 +1550,79 @@ export function SettingsTabView({
                               <span>{Math.round(p.speedKmh)} km/h</span>
                             </div>
                           ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Latency table (last 10 pings): feed->server, server->client, client->map, total */}
+                    <div className="border-t border-line pt-2">
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className="font-semibold text-ink">
+                          Latency (last {inspectedLatencyRows.length} pings, sec)
+                        </span>
+                        <span className="text-[10px] text-muted">
+                          feed→srv · srv→cli · cli→map · total
+                        </span>
+                      </div>
+                      {inspectedLatencyRows.length === 0 ? (
+                        <div className="text-muted">
+                          Waiting for ping telemetry…
+                        </div>
+                      ) : (
+                        <div className="thin-scrollbar max-h-40 overflow-x-auto overflow-y-auto rounded border border-line bg-surface">
+                          <table className="w-full border-collapse text-left font-mono text-[10px] tabular-nums">
+                            <thead className="sticky top-0 bg-subtle text-muted">
+                              <tr className="border-b border-line">
+                                <th className="px-1.5 py-1 font-semibold">Ping IST</th>
+                                <th className="px-1.5 py-1 text-right font-semibold">Feed→Srv</th>
+                                <th className="px-1.5 py-1 text-right font-semibold">Srv→Cli</th>
+                                <th className="px-1.5 py-1 text-right font-semibold">Cli→Map</th>
+                                <th className="px-1.5 py-1 text-right font-semibold">Total</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {inspectedLatencyRows
+                                .slice(-10)
+                                .reverse()
+                                .map((row) => (
+                                  <tr
+                                    key={row.pingTsMs}
+                                    className="border-b border-line/60 last:border-b-0"
+                                  >
+                                    <td className="px-1.5 py-1 text-ink whitespace-nowrap">
+                                      {formatPingTimeIST(Math.round(row.pingTsMs / 1000))}
+                                    </td>
+                                    <td className="px-1.5 py-1 text-right text-ink">
+                                      {row.feedToServerSec !== null
+                                        ? `${row.feedToServerSec.toFixed(1)}s`
+                                        : "—"}
+                                    </td>
+                                    <td
+                                      className={`px-1.5 py-1 text-right ${
+                                        row.serverToClientSec !== null &&
+                                        row.serverToClientSec > 15
+                                          ? "font-semibold text-heavy"
+                                          : "text-ink"
+                                      }`}
+                                    >
+                                      {row.serverToClientSec !== null
+                                        ? `${row.serverToClientSec.toFixed(1)}s`
+                                        : "—"}
+                                    </td>
+                                    <td className="px-1.5 py-1 text-right text-ink">
+                                      {row.clientToMapSec !== null
+                                        ? `${row.clientToMapSec.toFixed(2)}s`
+                                        : "—"}
+                                    </td>
+                                    <td className="px-1.5 py-1 text-right font-semibold text-ink">
+                                      {row.totalSec !== null
+                                        ? `${row.totalSec.toFixed(1)}s`
+                                        : "—"}
+                                    </td>
+                                  </tr>
+                                ))}
+                            </tbody>
+                          </table>
                         </div>
                       )}
                     </div>

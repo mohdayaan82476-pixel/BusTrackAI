@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Bus,
@@ -15,7 +15,7 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { useTransit } from "@/context/TransitContext";
 import { HYDERABAD_CENTER } from "@/lib/mockTransitData";
 import { matchesTransitQuery, searchTransit } from "@/lib/api";
@@ -24,6 +24,11 @@ import {
   formatRouteTitle,
   formatStopName,
 } from "@/lib/formatTransit";
+import { isUnverifiedVehicleCategory } from "@/lib/transitPlausibility";
+import {
+  busMatchesRouteKey,
+  setLivePollingActiveView,
+} from "@/lib/livePolling";
 import {
   BusTelemetry,
   JourneyOption,
@@ -35,6 +40,7 @@ import {
 import { SmartBusMap } from "@/components/map/SmartBusMap";
 import { BusCard, BusCardSkeleton } from "@/components/home/BusCard";
 import { NearbyBusesSheet } from "@/components/home/NearbyBusesSheet";
+import { FeedCheckedFooter } from "@/components/home/FeedCheckedFooter";
 import { ScheduledFallbackCard } from "@/components/home/ScheduledFallbackCard";
 import { ServiceFilterChips } from "@/components/home/ServiceFilterChips";
 import { BottomNav, HomeTab } from "@/components/nav/BottomNav";
@@ -75,7 +81,10 @@ export default function HomePage() {
     setShowUnverified,
     pipelineCounts,
     isUpdatingFeed,
+    lastFetchAtMs,
+    setActiveRouteKey,
   } = useTransit();
+  const prefersReducedMotion = useReducedMotion();
 
   const busesRef = useRef(buses);
   busesRef.current = buses;
@@ -100,6 +109,39 @@ export default function HomePage() {
   const [detailMode, setDetailMode] = useState<"live" | "scheduled" | null>(null);
   const [detailRouteId, setDetailRouteId] = useState<string | null>(null);
   const [scheduledMapBus, setScheduledMapBus] = useState<BusTelemetry | null>(null);
+
+  // Keep shared poller + Data status -> Live polling panel synced with the open view
+  useEffect(() => {
+    if (detailMode === "live" && selectedBusId) {
+      setActiveRouteKey(null);
+      const b = busesRef.current.find((item) => item.id === selectedBusId);
+      const label = b?.routeNumber
+        ? `Route ${b.routeNumber} · Bus ${selectedBusId}`
+        : `Bus ${selectedBusId}`;
+      setLivePollingActiveView({
+        activeView: "live_bus",
+        activeTargetLabel: label,
+        activeBusId: selectedBusId,
+        activeRouteKey: b?.routeNumber || null,
+      });
+    } else if (detailMode === "scheduled" && detailRouteId) {
+      setActiveRouteKey(detailRouteId);
+      setLivePollingActiveView({
+        activeView: "route",
+        activeTargetLabel: `Route ${detailRouteId}`,
+        activeBusId: null,
+        activeRouteKey: detailRouteId,
+      });
+    } else {
+      setActiveRouteKey(null);
+      setLivePollingActiveView({
+        activeView: "nearby",
+        activeTargetLabel: "Nearby Hyderabad",
+        activeBusId: null,
+        activeRouteKey: null,
+      });
+    }
+  }, [detailMode, selectedBusId, detailRouteId, setActiveRouteKey]);
 
   // Journey Planner overlay + map pick state
   const [plannerOpen, setPlannerOpen] = useState(false);
@@ -295,19 +337,16 @@ export default function HomePage() {
 
   const isBusUnverifiedOrParked = useCallback(
     (b: BusTelemetry) =>
-      b.verificationCategory === "unverified" ||
+      isUnverifiedVehicleCategory(b.verificationCategory) ||
       b.verificationCategory === "parked" ||
       Boolean(b.isParked || b.serviceStatus === "parked"),
     []
   );
 
-  const isBusScheduledOrMoving = useCallback(
+  const isBusVerifiedScheduled = useCallback(
     (b: BusTelemetry) => {
       if (b.verificationCategory) {
-        return (
-          b.verificationCategory === "scheduled_in_service" ||
-          b.verificationCategory === "moving_gps_only"
-        );
+        return b.verificationCategory === "scheduled_in_service";
       }
       return !isBusOutOfService(b) && !isBusUnverifiedOrParked(b);
     },
@@ -326,11 +365,26 @@ export default function HomePage() {
   }, [buses, pipelineCounts?.outOfService, isBusOutOfService]);
 
   const unverifiedCount = useMemo(() => {
-    if (typeof pipelineCounts?.unverified === "number") {
-      return pipelineCounts.unverified;
+    if (
+      typeof pipelineCounts?.unverified === "number" ||
+      typeof pipelineCounts?.movingGpsOnly === "number" ||
+      typeof pipelineCounts?.unknownIdentity === "number"
+    ) {
+      return (
+        (pipelineCounts?.movingGpsOnly ?? 0) +
+        (pipelineCounts?.unknownIdentity ?? 0) +
+        (pipelineCounts?.unverified ?? 0)
+      );
     }
-    return buses.filter((b) => b.verificationCategory === "unverified").length;
-  }, [buses, pipelineCounts?.unverified]);
+    return buses.filter((b) =>
+      isUnverifiedVehicleCategory(b.verificationCategory)
+    ).length;
+  }, [
+    buses,
+    pipelineCounts?.movingGpsOnly,
+    pipelineCounts?.unknownIdentity,
+    pipelineCounts?.unverified,
+  ]);
 
   const visibleBuses = useMemo(
     () =>
@@ -342,10 +396,10 @@ export default function HomePage() {
     [buses, showOutOfService, showUnverified, isBusOutOfService, isBusUnverifiedOrParked]
   );
 
-  // City / Airport / Intercity tab counts strictly use ONLY Scheduled + Moving
-  const scheduledAndMovingBuses = useMemo(
-    () => buses.filter((b) => isBusScheduledOrMoving(b)),
-    [buses, isBusScheduledOrMoving]
+  // City / Airport / Intercity tab counts strictly use ONLY verified Scheduled buses
+  const verifiedScheduledBuses = useMemo(
+    () => buses.filter((b) => isBusVerifiedScheduled(b)),
+    [buses, isBusVerifiedScheduled]
   );
 
   const pushpakPool = useMemo(
@@ -367,14 +421,14 @@ export default function HomePage() {
     let city = 0;
     let pushpak = 0;
     let intercity = 0;
-    for (const b of scheduledAndMovingBuses) {
+    for (const b of verifiedScheduledBuses) {
       const cat = classifyTransitCategory(b);
       if (cat === "pushpak") pushpak++;
       else if (cat === "intercity") intercity++;
       else city++;
     }
     return { city, pushpak, intercity };
-  }, [scheduledAndMovingBuses]);
+  }, [verifiedScheduledBuses]);
 
   const handleSelectFilter = useCallback(
     (nextFilter: ServiceFilterChip) => {
@@ -429,15 +483,58 @@ export default function HomePage() {
     pinnedBus,
   ]);
 
+  // Live buses matching the currently open route view (from shared live fleet)
+  const routeLiveBuses = useMemo(() => {
+    if (detailMode !== "scheduled" || !detailRouteId) return [];
+    const keys = [detailRouteId, scheduledMapBus?.routeNumber]
+      .filter((k): k is string => Boolean(k && k.trim()))
+      .map((k) => k.trim());
+    if (keys.length === 0) return [];
+    return buses.filter((b) => {
+      if (isUnverifiedVehicleCategory(b.verificationCategory) && !showUnverified) {
+        return false;
+      }
+      return keys.some((k) => busMatchesRouteKey(b, k));
+    });
+  }, [detailMode, detailRouteId, scheduledMapBus?.routeNumber, buses, showUnverified]);
+
+  const mapBuses = useMemo(() => {
+    if (detailMode === "scheduled" && routeLiveBuses.length > 0) {
+      return routeLiveBuses;
+    }
+    return filteredBuses;
+  }, [detailMode, routeLiveBuses, filteredBuses]);
+
   const selectedBus = useMemo(() => {
-    if (detailMode === "scheduled" && scheduledMapBus) return scheduledMapBus;
+    if (detailMode === "scheduled") {
+      if (routeLiveBuses.length > 0) {
+        const lead = routeLiveBuses[0];
+        if (
+          lead.routePath.length < 2 &&
+          scheduledMapBus &&
+          scheduledMapBus.routePath.length >= 2
+        ) {
+          return { ...lead, routePath: scheduledMapBus.routePath };
+        }
+        return lead;
+      }
+      if (scheduledMapBus) return scheduledMapBus;
+    }
     return (
       filteredBuses.find((b) => b.id === selectedBusId) ??
       buses.find((b) => b.id === selectedBusId) ??
       pinnedBus ??
       null
     );
-  }, [detailMode, scheduledMapBus, filteredBuses, buses, selectedBusId, pinnedBus]);
+  }, [
+    detailMode,
+    routeLiveBuses,
+    scheduledMapBus,
+    filteredBuses,
+    buses,
+    selectedBusId,
+    pinnedBus,
+  ]);
 
   const [debouncedFilteredCount, setDebouncedFilteredCount] = useState(
     filteredBuses.length
@@ -551,6 +648,13 @@ export default function HomePage() {
                 bus.origin,
                 bus.destination
               );
+              const busUnverified = isUnverifiedVehicleCategory(
+                bus.verificationCategory
+              );
+              const badgeText =
+                bus.displayedName ||
+                bus.routeNumber ||
+                (bus.id ? `ID ${bus.id}` : "ID");
               return (
                 <button
                   key={`sug-bus-${bus.id}`}
@@ -558,8 +662,16 @@ export default function HomePage() {
                   onClick={() => handleSelectLiveSearchBus(bus)}
                   className="flex min-h-[52px] w-full items-center gap-3 rounded-card border border-line bg-canvas px-3 py-2.5 text-left transition-colors hover:bg-subtle active:bg-brand-tint focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
                 >
-                  <span className="flex h-8 w-[56px] shrink-0 items-center justify-center rounded-chip bg-brand px-1.5 text-[14px] font-bold text-white tabular-nums">
-                    <span className="truncate">{bus.routeNumber || "BUS"}</span>
+                  <span
+                    className={`inline-flex min-h-8 min-w-[56px] max-w-[136px] shrink-0 items-center justify-center rounded-chip px-2 py-1 text-center font-bold leading-[1.15] tabular-nums ${
+                      badgeText.length > 8 ? "text-[11px]" : "text-[13px]"
+                    } ${
+                      busUnverified || bus.isOutOfService || bus.isParked
+                        ? "border border-line bg-subtle text-muted"
+                        : "bg-brand text-white"
+                    }`}
+                  >
+                    <span className="break-words whitespace-normal">{badgeText}</span>
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-[14px] font-semibold text-ink">
@@ -567,16 +679,18 @@ export default function HomePage() {
                     </p>
                     <p className="truncate text-[12px] text-muted tabular-nums">
                       {bus.isOutOfService || bus.serviceStatus === "not_in_service"
-                        ? "Not in service"
-                        : bus.nextStop?.trim()
-                          ? `Next: ${formatStopName(bus.nextStop)} · ${
-                              bus.etaMinutes === null ? "—" : `${bus.etaMinutes} min`
-                            }`
-                          : bus.isParked || bus.serviceStatus === "parked"
-                            ? "Parked / not moving · —"
-                            : bus.etaMinutes === null
-                              ? "Live · —"
-                              : `${bus.etaMinutes} min`}
+                        ? "Out of service"
+                        : busUnverified
+                          ? "Unverified · schedule unavailable"
+                          : bus.nextStop?.trim()
+                            ? `Next: ${formatStopName(bus.nextStop)} · ${
+                                bus.etaMinutes === null ? "—" : `${bus.etaMinutes} min`
+                              }`
+                            : bus.isParked || bus.serviceStatus === "parked"
+                              ? "Parked / not moving · —"
+                              : bus.etaMinutes === null
+                                ? "Scheduled in service · —"
+                                : `${bus.etaMinutes} min`}
                     </p>
                   </div>
                 </button>
@@ -606,9 +720,11 @@ export default function HomePage() {
                   }
                   className="flex min-h-[52px] w-full items-center gap-3 rounded-card border border-line bg-canvas px-3 py-2.5 text-left transition-colors hover:bg-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
                 >
-                  <span className="flex h-8 w-[56px] shrink-0 items-center justify-center rounded-chip border border-line bg-surface px-1.5 text-[13px] font-bold text-ink tabular-nums">
-                    <Bus className="mr-1 h-3 w-3 text-brand" />
-                    <span className="truncate">{sr.routeNumber}</span>
+                  <span className="inline-flex min-h-8 min-w-[56px] max-w-[136px] shrink-0 items-center justify-center gap-1 rounded-chip border border-line bg-surface px-2 py-1 text-center text-[12px] font-bold leading-[1.15] text-ink tabular-nums">
+                    <Bus className="h-3 w-3 shrink-0 text-brand" />
+                    <span className="break-words whitespace-normal">
+                      {sr.routeNumber}
+                    </span>
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-[13px] font-semibold text-ink">
@@ -714,6 +830,7 @@ export default function HomePage() {
                     busId={selectedBusId ?? undefined}
                     routeIdOrNumber={detailRouteId ?? undefined}
                     onBack={handleCloseDetail}
+                    onSelectBus={handleSelectBus}
                     onRoutePathReady={(schedBus) => {
                       setScheduledMapBus(schedBus);
                       setMapCenter({ lat: schedBus.lat, lng: schedBus.lng });
@@ -774,7 +891,7 @@ export default function HomePage() {
                       {(unverifiedCount > 0 || showUnverified) && (
                         <label className="flex cursor-pointer items-center justify-between gap-2 rounded-card border border-line bg-canvas px-3 py-1.5 text-[12px] text-muted transition-colors hover:text-ink">
                           <span className="truncate font-medium">
-                            Show unverified buses
+                            Show unverified vehicles
                             {unverifiedCount > 0 ? (
                               <span className="ml-1 tabular-nums text-[11px] opacity-80">
                                 ({unverifiedCount})
@@ -840,7 +957,7 @@ export default function HomePage() {
                             No verified live buses right now
                           </p>
                           <p className="mt-1 text-[12px] text-muted">
-                            Only verified Scheduled in service and Moving (GPS only) buses are shown by default.
+                            Only verified Scheduled in service buses are shown by default.
                           </p>
                           <div className="mt-3 flex flex-col gap-2">
                             {!showUnverified && unverifiedCount > 0 && (
@@ -850,7 +967,7 @@ export default function HomePage() {
                                 className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-card border border-line bg-surface px-3 py-2 text-[13px] font-semibold text-ink shadow-card hover:bg-subtle"
                               >
                                 <span>
-                                  Show unverified buses ({unverifiedCount})
+                                  Show unverified vehicles ({unverifiedCount})
                                 </span>
                               </button>
                             )}
@@ -896,16 +1013,32 @@ export default function HomePage() {
                       ) : (
                         <div className="space-y-2">
                           {filteredBuses.map((bus) => (
-                            <BusCard
+                            <motion.div
                               key={`desk-${bus.id}`}
-                              bus={bus}
-                              selected={selectedBusId === bus.id}
-                              onClick={() => handleSelectBus(bus)}
-                            />
+                              layout="position"
+                              initial={prefersReducedMotion ? false : { opacity: 0 }}
+                              animate={{ opacity: 1 }}
+                              transition={{
+                                duration: prefersReducedMotion ? 0 : 0.24,
+                                ease: "easeOut",
+                              }}
+                            >
+                              <BusCard
+                                bus={bus}
+                                selected={selectedBusId === bus.id}
+                                lastFetchAtMs={lastFetchAtMs}
+                                feedError={feedError}
+                                onClick={() => handleSelectBus(bus)}
+                              />
+                            </motion.div>
                           ))}
                         </div>
                       )}
                     </div>
+                    <FeedCheckedFooter
+                      lastFetchAtMs={lastFetchAtMs}
+                      isUpdatingFeed={isUpdatingFeed}
+                    />
                   </>
                 )}
               </>
@@ -946,8 +1079,12 @@ export default function HomePage() {
         >
           <div className="relative z-0 isolate min-h-0 flex-1 overflow-hidden bg-subtle">
             <SmartBusMap
-              buses={filteredBuses}
-              selectedBusId={selectedBusId}
+              buses={mapBuses}
+              selectedBusId={
+                detailMode === "scheduled" && routeLiveBuses.length > 0
+                  ? routeLiveBuses[0].id
+                  : selectedBusId
+              }
               focusBus={selectedBus}
               showPolyline={true}
               activeJourney={activeJourney}
@@ -1151,6 +1288,7 @@ export default function HomePage() {
               onToggleUnverified={setShowUnverified}
               unverifiedCount={unverifiedCount}
               isUpdatingFeed={isUpdatingFeed}
+              lastFetchAtMs={lastFetchAtMs}
             />
           </div>
         </div>

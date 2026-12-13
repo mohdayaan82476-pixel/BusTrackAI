@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+
 import { AnimatePresence, motion } from "framer-motion";
 import { AlertTriangle, Bell, Bus, X } from "lucide-react";
 import { useTransit } from "@/context/TransitContext";
@@ -47,7 +47,7 @@ export function NotificationsDrawer({
                 type="button"
                 onClick={onClose}
                 aria-label="Close alerts"
-                className="flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
+                className="-mr-1.5 flex h-11 w-11 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
               >
                 <X className="h-4 w-4" />
               </button>

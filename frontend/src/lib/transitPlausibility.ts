@@ -404,7 +404,7 @@ export function projectPointOntoPolyline(
 
 /**
  * Determines the next stop index by projecting both the bus position and every stop
- * onto the route shape (or stop-to-stop polyline if no shape exists).
+ * onto the bus's validated route shape. Never synthesizes straight lines between stops.
  */
 export function findNextStopIndexOnShape(params: {
   busPos: LatLng;
@@ -416,15 +416,10 @@ export function findNextStopIndexOnShape(params: {
     return { currentStopIndex: 0, busAlongMeters: null, stopAlongMeters: [] };
   }
 
-  const polyline =
-    shape && shape.length >= 2
-      ? shape
-      : stops.length >= 2
-        ? stops.map((s) => ({ lat: s.lat, lng: s.lng }))
-        : null;
+  const polyline = shape && shape.length >= 2 ? shape : null;
 
   if (!polyline) {
-    return { currentStopIndex: 0, busAlongMeters: 0, stopAlongMeters: [0] };
+    return { currentStopIndex: 0, busAlongMeters: null, stopAlongMeters: [] };
   }
 
   const busProj = projectPointOntoPolyline(busPos, polyline);
@@ -885,3 +880,129 @@ export function evaluateBusPlausibility(params: {
     fleetMedianPingIntervalSec: signalCalc.fleetMedianSec,
   };
 }
+
+// ============================================================================
+// STEP 7: Strict Vehicle Plate, Displayed Name & Unknown Identity Rules
+// ============================================================================
+
+export const NO_PLATE_REPORTED = "No plate reported";
+
+export interface VehicleIdentityResolution {
+  /** Authentic license plate from vehicle.license_plate -> vehicle.label, or "" if none. Never from hash or internal ID. */
+  plate: string;
+  /** Human-facing plate string: authentic plate or "No plate reported". */
+  plateDisplay: string;
+  plateSource: "vehicle.license_plate" | "vehicle.label" | "none";
+  /** Displayed route/vehicle name. If falling back to vehicle.id, strictly formatted as "ID <vehicleId>". */
+  displayedName: string;
+  /** Exact provenance explaining which field was chosen as displayedName and why. */
+  displayedNameSource: string;
+  /** True when the vehicle has no trip_id, no route_id, and no authentic license_plate or label. */
+  isUnknownIdentity: boolean;
+}
+
+function isAuthenticPlateValue(raw: string | null | undefined, vehicleId: string): boolean {
+  const val = (raw ?? "").trim();
+  if (!val) return false;
+  // Never treat internal vehicle.id or purely numeric/hex internal IDs as a license plate
+  if (vehicleId && val === vehicleId) return false;
+  if (/^\d+$/.test(val)) return false;
+  if (/^[0-9a-f]{8,}$/i.test(val)) return false;
+  // Require at least one letter and one digit (real registration plate/label)
+  if (!/[A-Za-z]/.test(val) || !/\d/.test(val)) return false;
+  return true;
+}
+
+/**
+ * Resolves vehicle plate and displayed name strictly from raw GTFS-RT & matched static GTFS fields:
+ * - Plate comes ONLY from vehicle.license_plate, then vehicle.label — NEVER from a hash or internal ID.
+ * - If no authentic plate exists, plate="" and plateDisplay="No plate reported".
+ * - Displayed name prefers exact matched static route_short_name, then vehicle.license_plate,
+ *   then vehicle.label, and finally "ID <vehicle.id>" (never presenting vehicle.id as a plate).
+ * - Unknown identity = no trip_id, no route_id, and no authentic license_plate or label.
+ */
+export function resolveVehicleIdentityAndPlate(params: {
+  vehicleId: string;
+  rawLicensePlate: string | null | undefined;
+  rawVehicleLabel: string | null | undefined;
+  rtTripId: string | null | undefined;
+  rtRouteId: string | null | undefined;
+  staticRouteShortName: string | null | undefined;
+  tripMatched: boolean;
+}): VehicleIdentityResolution {
+  const vid = (params.vehicleId ?? "").trim();
+  const rawPlate = (params.rawLicensePlate ?? "").trim();
+  const rawLabel = (params.rawVehicleLabel ?? "").trim();
+  const rtTripId = (params.rtTripId ?? "").trim();
+  const rtRouteId = (params.rtRouteId ?? "").trim();
+  const staticShort = (params.staticRouteShortName ?? "").trim();
+
+  let plate = "";
+  let plateSource: "vehicle.license_plate" | "vehicle.label" | "none" = "none";
+
+  if (isAuthenticPlateValue(rawPlate, vid)) {
+    plate = rawPlate;
+    plateSource = "vehicle.license_plate";
+  } else if (isAuthenticPlateValue(rawLabel, vid)) {
+    plate = rawLabel;
+    plateSource = "vehicle.label";
+  }
+
+  const plateDisplay = plate || NO_PLATE_REPORTED;
+
+  let displayedName: string;
+  let displayedNameSource: string;
+
+  const isHashOrInternal = (val: string): boolean =>
+    !val || val === vid || /^\d+$/.test(val) || /^[0-9a-f]{8,}$/i.test(val);
+
+  if (params.tripMatched && staticShort) {
+    displayedName = staticShort;
+    displayedNameSource = `static GTFS route_short_name (${staticShort}) via exact trip + route match`;
+  } else if (plateSource === "vehicle.license_plate" && plate) {
+    displayedName = plate;
+    displayedNameSource = "vehicle.license_plate (no exact static route match)";
+  } else if (plateSource === "vehicle.label" && plate) {
+    displayedName = plate;
+    displayedNameSource = "vehicle.label (no exact static route match)";
+  } else if (rawLabel && !isHashOrInternal(rawLabel)) {
+    displayedName = rawLabel;
+    displayedNameSource = "vehicle.label (no trip/route/plate)";
+  } else if (vid) {
+    displayedName = `ID ${vid}`;
+    displayedNameSource = "vehicle.id fallback (no trip, route, license_plate, or label — labelled as ID)";
+  } else {
+    displayedName = "Unknown";
+    displayedNameSource = "missing all identity fields";
+  }
+
+  const hasAnyRawPlateOrLabel =
+    plateSource !== "none" ||
+    !isHashOrInternal(rawLabel) ||
+    !isHashOrInternal(rawPlate);
+  const isUnknownIdentity = !rtTripId && !rtRouteId && !hasAnyRawPlateOrLabel;
+
+  return {
+    plate,
+    plateDisplay,
+    plateSource,
+    displayedName,
+    displayedNameSource,
+    isUnknownIdentity,
+  };
+}
+
+/**
+ * Returns true if the vehicle should be hidden by default and shown with a grey
+ * "Unverified" badge + grey map marker (never green Live, never brand red marker).
+ */
+export function isUnverifiedVehicleCategory(
+  category: string | undefined | null
+): boolean {
+  return (
+    category === "unknown_identity" ||
+    category === "moving_gps_only" ||
+    category === "unverified"
+  );
+}
+

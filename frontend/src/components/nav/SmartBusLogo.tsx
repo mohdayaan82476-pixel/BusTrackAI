@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+
 
 interface SmartBusLogoProps {
   size?: "sm" | "md";

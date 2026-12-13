@@ -130,7 +130,7 @@ export function ReportIssueModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
+                className="-mr-1.5 flex h-11 w-11 items-center justify-center rounded-lg text-muted hover:bg-subtle hover:text-ink"
                 aria-label="Close report modal"
               >
                 <X className="h-5 w-5" />

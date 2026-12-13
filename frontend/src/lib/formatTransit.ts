@@ -79,6 +79,7 @@ const EXACT_ACRONYMS: Record<string, string> = {
   rc: "RC",
   ac: "AC",
   it: "IT",
+  id: "ID",
 };
 
 /**
@@ -126,6 +127,14 @@ export function formatGtfsText(raw: string | null | undefined): string {
       return tok.replace(clean, EXACT_ACRONYMS[lower]);
     }
     if (tok === "L.B." || lower === "l.b.") return "L.B.";
+    // Preserve Indian vehicle registration plates (e.g., AP29Z3283, TS09UB1234, TG10T5982) in uppercase
+    if (/^[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{3,4}$/i.test(clean)) {
+      return tok.replace(clean, clean.toUpperCase());
+    }
+    // Preserve compact ID tokens (e.g., ID12799162, ID-12799162) in uppercase
+    if (/^id[-_]?\d+$/i.test(clean)) {
+      return tok.replace(clean, clean.toUpperCase());
+    }
     // Preserve hyphenated/slashed route codes and Roman/numeric words
     if (/^\d+[a-zA-Z]?$/.test(tok)) return tok.toUpperCase();
     // Convert ALL CAPS or all-lowercase words to Title Case cleanly

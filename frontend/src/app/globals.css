@@ -106,3 +106,45 @@ body {
 .thin-scrollbar::-webkit-scrollbar-thumb:hover {
   background-color: rgba(107, 114, 128, 0.55);
 }
+
+/* ==========================================================================
+   Live Transit Animations (< 300ms transitions, respects prefers-reduced-motion)
+   ========================================================================== */
+@keyframes smartbus-live-pulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(21, 128, 61, 0.55);
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 0.85;
+    box-shadow: 0 0 0 4px rgba(21, 128, 61, 0);
+  }
+}
+
+.live-dot-pulse {
+  animation: smartbus-live-pulse 1.8s ease-in-out infinite;
+}
+
+.bus-marker-fade {
+  transition: opacity 220ms ease-out, transform 220ms ease-out;
+  will-change: opacity, transform;
+}
+
+.num-tick {
+  transition: color 200ms ease-out, opacity 200ms ease-out;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot-pulse,
+  .animate-pulse {
+    animation: none !important;
+  }
+  .bus-marker-fade,
+  .num-tick {
+    transition: none !important;
+  }
+}
+

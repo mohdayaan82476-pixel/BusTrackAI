@@ -1,6 +1,6 @@
 "use client";
 
-import React, { use, useCallback, useEffect, useRef, useState } from "react";
+import { use, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -33,8 +33,20 @@ import {
 import { requestNotificationPermission } from "@/lib/alerts";
 import { formatRouteTitle, formatStopName } from "@/lib/formatTransit";
 import { LiveRouteTimeline } from "@/components/bus/LiveRouteTimeline";
+import { FeedCheckedFooter } from "@/components/home/FeedCheckedFooter";
 import { SmartBusMap } from "@/components/map/SmartBusMap";
 import { NotificationsDrawer } from "@/components/modals/NotificationsDrawer";
+import { useSharedNow1s } from "@/lib/liveClock";
+import { formatTickingAge, recordClientReceivedBuses } from "@/lib/liveLatency";
+import {
+  extractBusPingTimestampMs,
+  isWaitingForNextGpsUpdate,
+  setLivePollingActiveView,
+} from "@/lib/livePolling";
+import {
+  isUnverifiedVehicleCategory,
+  NO_PLATE_REPORTED,
+} from "@/lib/transitPlausibility";
 import { BusStopsTimelineResponse, BusTelemetry } from "@/types/transit";
 
 export default function BusDetailsPage({
@@ -47,7 +59,14 @@ export default function BusDetailsPage({
   const {
     theme,
     toggleTheme,
+    buses,
     getBusById,
+    setSelectedBusId,
+    upsertBusesInFleet,
+    lastFetchAtMs,
+    isUpdatingFeed,
+    feedError,
+    checkForUpdatesNow,
     notifiedBusIds,
     toggleNotifyBus,
     reports,
@@ -56,6 +75,8 @@ export default function BusDetailsPage({
   const decodedId = id.map(decodeURIComponent).join("/");
   const getBusByIdRef = useRef(getBusById);
   getBusByIdRef.current = getBusById;
+  const upsertRef = useRef(upsertBusesInFleet);
+  upsertRef.current = upsertBusesInFleet;
 
   const [lifecycle, setLifecycle] = useState<BusTrackerLifecycleState>(() => {
     const seed = getBusById(decodedId) ?? null;
@@ -63,7 +84,7 @@ export default function BusDetailsPage({
     if (seed) saveCachedPingHistory(seed.id, init.pingTimestampsMs);
     return init;
   });
-  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+  const nowTickMs = useSharedNow1s();
   const [initialFetchDone, setInitialFetchDone] = useState(
     Boolean(lifecycle.bus)
   );
@@ -91,52 +112,65 @@ export default function BusDetailsPage({
     []
   );
 
-  // 1s wall-clock ticker for accurate live signal age from telemetry timestamp
+  // Register this bus with the shared TransitContext 10s poller & diagnostics view
   useEffect(() => {
-    const timer = setInterval(() => {
-      setNowTickMs(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
+    setSelectedBusId(decodedId);
+    setLivePollingActiveView({
+      activeView: "live_bus",
+      activeTargetLabel: `Bus ${decodedId}`,
+      activeBusId: decodedId,
+      activeRouteKey: null,
+    });
 
-  // Poll telemetry: 5s while LIVE/PARKED, 10s while SIGNAL_LOST, 15s while NOT_IN_SERVICE
-  const currentPhase = lifecycle.phase;
-  useEffect(() => {
     let active = true;
-
-    const pollBus = async () => {
-      const outcome = await fetchBusDetailsWithOutcome(decodedId);
-      if (!active) return;
-      const pollNowMs = Date.now();
-      setNowTickMs(pollNowMs);
-      setLifecycle((prev) => {
-        const next = reduceBusLifecycle(prev, { ...outcome, nowMs: pollNowMs });
+    const existing = getBusByIdRef.current(decodedId);
+    if (!existing) {
+      void fetchBusDetailsWithOutcome(decodedId).then((outcome) => {
+        if (!active) return;
+        const pollNowMs = Date.now();
         if (outcome.kind === "telemetry") {
-          saveCachedPingHistory(outcome.bus.id, next.pingTimestampsMs);
-          logSelectedBusSignal(outcome.bus, next, pollNowMs);
+          recordClientReceivedBuses([outcome.bus], pollNowMs);
+          upsertRef.current([outcome.bus]);
         }
-        return next;
+        setLifecycle((prev) => {
+          const next = reduceBusLifecycle(prev, { ...outcome, nowMs: pollNowMs });
+          if (outcome.kind === "telemetry") {
+            saveCachedPingHistory(outcome.bus.id, next.pingTimestampsMs);
+            logSelectedBusSignal(outcome.bus, next, pollNowMs);
+          }
+          return next;
+        });
+        setInitialFetchDone(true);
       });
+    } else {
       setInitialFetchDone(true);
-    };
+    }
 
-    void pollBus();
-    const intervalMs =
-      currentPhase === "NOT_IN_SERVICE"
-        ? 15_000
-        : currentPhase === "SIGNAL_LOST"
-          ? 10_000
-          : 5_000;
-    const timer = setInterval(() => {
-      void pollBus();
-    }, intervalMs);
     return () => {
       active = false;
-      clearInterval(timer);
     };
-  }, [decodedId, currentPhase]);
+  }, [decodedId, setSelectedBusId]);
 
-  const bus = lifecycle.bus ?? getBusByIdRef.current(decodedId) ?? null;
+  // Synchronize directly from shared live fleet (refreshed every 10s without restarting timers)
+  const sharedBus = buses.find((b) => b.id === decodedId) ?? null;
+
+  useEffect(() => {
+    if (!sharedBus) return;
+    const nowMs = Date.now();
+    setLifecycle((prev) => {
+      const next = reduceBusLifecycle(prev, {
+        kind: "telemetry",
+        bus: sharedBus,
+        nowMs,
+      });
+      saveCachedPingHistory(sharedBus.id, next.pingTimestampsMs);
+      logSelectedBusSignal(sharedBus, next, nowMs);
+      return next;
+    });
+    setInitialFetchDone(true);
+  }, [sharedBus, lastFetchAtMs]);
+
+  const bus = lifecycle.bus ?? sharedBus ?? getBusByIdRef.current(decodedId) ?? null;
   const phase = lifecycle.phase;
 
   const latestBusRef = useRef<BusTelemetry | null>(bus);
@@ -152,7 +186,7 @@ export default function BusDetailsPage({
     );
     if (res) {
       setTimeline(res);
-      setTimelineError(res.stops.length === 0);
+      setTimelineError(false);
     } else {
       setTimelineError(true);
     }
@@ -170,7 +204,7 @@ export default function BusDetailsPage({
       if (!active) return;
       if (res) {
         setTimeline(res);
-        setTimelineError(res.stops.length === 0);
+        setTimelineError(false);
       } else {
         setTimelineError(true);
       }
@@ -228,22 +262,51 @@ export default function BusDetailsPage({
     bus.destination
   );
   const isUnmatched = bus.tripMatchMethod === "unmatched";
-  const showNextStop =
-    phase !== "NOT_IN_SERVICE" &&
-    phase !== "PARKED" &&
-    !isUnmatched &&
-    Boolean(bus.nextStop?.trim());
-  const cleanNextStop = showNextStop ? formatStopName(bus.nextStop) : "";
-  const showEndsTime =
-    phase !== "NOT_IN_SERVICE" &&
-    !isUnmatched &&
-    Boolean(bus.scheduledEndIST);
-  const isAlertSet = notifiedBusIds.includes(bus.id);
-  const hasUnreadBell = reports.length > 0 || notifiedBusIds.length > 0;
+  const isUnverifiedVehicle = isUnverifiedVehicleCategory(
+    bus.verificationCategory
+  );
   const ageSec =
     lifecycle.lastKnownTimestampMs > 0
       ? computeTelemetryAgeSec(lifecycle.lastKnownTimestampMs, nowTickMs)
       : lifecycle.lastComputedAgeSec;
+  const isExactTripMatch =
+    !isUnverifiedVehicle &&
+    (bus.tripMatchMethod === "exact_trip_id" ||
+      bus.tripMatchMethod === "exact_trip_id_start_time");
+  const isScheduledNotLiveGps =
+    isExactTripMatch &&
+    (phase === "SIGNAL_LOST" ||
+      phase === "NOT_IN_SERVICE" ||
+      ageSec >= (bus.liveThresholdSec ?? 300));
+  const nearestStopLabel =
+    bus.nearestStopName &&
+    typeof bus.nearestStopDistanceM === "number" &&
+    bus.nearestStopDistanceM <= 300
+      ? formatStopName(bus.nearestStopName)
+      : null;
+  const displayName =
+    (
+      bus.displayedName ||
+      bus.routeNumber ||
+      bus.vehiclePlate ||
+      (bus.id ? `ID ${bus.id}` : "ID")
+    ).trim() || "ID";
+  const plateLabel =
+    bus.plateDisplay?.trim() || bus.vehiclePlate?.trim() || NO_PLATE_REPORTED;
+  const showNextStop =
+    phase !== "NOT_IN_SERVICE" &&
+    phase !== "PARKED" &&
+    !isUnverifiedVehicle &&
+    !isUnmatched &&
+    !isScheduledNotLiveGps &&
+    Boolean(bus.nextStop?.trim());
+  const cleanNextStop = showNextStop ? formatStopName(bus.nextStop) : "";
+  const showEndsTime =
+    !isUnverifiedVehicle &&
+    !isUnmatched &&
+    Boolean(bus.scheduledEndIST);
+  const isAlertSet = notifiedBusIds.includes(bus.id);
+  const hasUnreadBell = reports.length > 0 || notifiedBusIds.length > 0;
 
   const handleToggleNotify = async () => {
     const added = toggleNotifyBus(bus.id);
@@ -330,44 +393,88 @@ export default function BusDetailsPage({
           {/* Route chip + Single compact Status chip */}
           <div className="flex flex-wrap items-center gap-2">
             <div
-              className={`flex h-7 min-w-[48px] max-w-[84px] shrink-0 items-center justify-center rounded-chip px-2 text-[13px] font-bold tabular-nums ${
-                phase === "NOT_IN_SERVICE"
+              className={`inline-flex min-h-7 min-w-[48px] max-w-[152px] shrink-0 items-center justify-center rounded-chip px-2 py-1 text-center font-bold leading-[1.15] tabular-nums ${
+                displayName.length > 8 ? "text-[11px]" : "text-[13px]"
+              } ${
+                phase === "NOT_IN_SERVICE" || phase === "PARKED" || isUnverifiedVehicle
                   ? "border border-line bg-subtle text-muted"
                   : "bg-brand text-white"
               }`}
             >
-              <span className="truncate">{bus.routeNumber || "BUS"}</span>
+              <span className="break-words whitespace-normal">{displayName}</span>
             </div>
 
-            {phase === "LIVE" && (
-              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-pill border border-live/30 bg-live/10 px-2.5 py-0.5 text-[11px] font-semibold text-live">
-                <span className="h-1.5 w-1.5 rounded-full bg-live animate-pulse" />
-                <span>Live</span>
+            {phase === "NOT_IN_SERVICE" ? (
+              <span className="inline-flex shrink-0 items-center rounded-pill border border-line bg-subtle px-2.5 py-0.5 text-[11px] font-semibold text-muted">
+                Out of service
               </span>
-            )}
-            {phase === "SIGNAL_LOST" && (
-              <span className="inline-flex shrink-0 items-center rounded-pill border border-delay/40 bg-delay/10 px-2.5 py-0.5 text-[11px] font-semibold text-delay tabular-nums">
-                Signal lost · {formatSignalAgeLabel(ageSec)}
-              </span>
-            )}
-            {phase === "PARKED" && (
+            ) : phase === "PARKED" ? (
               <span className="inline-flex shrink-0 items-center rounded-pill border border-line bg-subtle px-2.5 py-0.5 text-[11px] font-semibold text-muted">
                 Parked
               </span>
-            )}
-            {phase === "NOT_IN_SERVICE" && (
+            ) : isUnverifiedVehicle ? (
               <span className="inline-flex shrink-0 items-center rounded-pill border border-line bg-subtle px-2.5 py-0.5 text-[11px] font-semibold text-muted">
-                Not in service
+                Unverified
+              </span>
+            ) : phase === "SIGNAL_LOST" ? (
+              <span className="inline-flex shrink-0 items-center rounded-pill border border-delay/40 bg-delay/10 px-2.5 py-0.5 text-[11px] font-semibold text-delay tabular-nums">
+                Signal lost · {formatTickingAge(ageSec)}
+              </span>
+            ) : (
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-pill border border-live/30 bg-live/10 px-2.5 py-0.5 text-[11px] font-semibold text-live">
+                <span className="live-dot-pulse h-1.5 w-1.5 rounded-full bg-live" />
+                <span>Scheduled in service</span>
               </span>
             )}
+            <span className="ml-auto inline-flex flex-wrap items-center justify-end gap-1.5 text-[11px] text-muted tabular-nums">
+              <span className="num-tick break-words">
+                Updated {formatTickingAge(ageSec)}
+              </span>
+              <button
+                type="button"
+                onClick={() => void checkForUpdatesNow()}
+                aria-label="Check for updates"
+                title="Check for updates"
+                className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-line bg-canvas text-muted transition-colors hover:bg-subtle hover:text-ink"
+              >
+                <RefreshCw
+                  className={`h-2.5 w-2.5 ${isUpdatingFeed ? "animate-spin" : ""}`}
+                />
+              </button>
+            </span>
           </div>
+
+          {nearestStopLabel && (
+            <p className="mt-1 text-[11px] text-muted">
+              Last seen near {nearestStopLabel}
+            </p>
+          )}
 
           {/* Route title (max 2 lines) */}
           <h1 className="mt-2 line-clamp-2 text-[15px] font-semibold leading-snug text-ink">
             {cleanRouteTitle}
           </h1>
 
-          {/* Next stop + Ends time (hidden when unmatched, parked, or not in service) */}
+          {/* Authentic vehicle plate */}
+          <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-muted tabular-nums">
+            <span className="truncate">
+              Plate:{" "}
+              <span
+                className={
+                  plateLabel === NO_PLATE_REPORTED
+                    ? "text-muted"
+                    : "font-mono font-semibold text-ink"
+                }
+              >
+                {plateLabel}
+              </span>
+            </span>
+            <span className="shrink-0 font-mono text-[11px] text-muted">
+              ID {bus.id}
+            </span>
+          </div>
+
+          {/* Next stop + Ends time (hidden when unmatched, unverified, parked, or not in service) */}
           {(showNextStop || showEndsTime) && (
             <div className="mt-1 flex items-center justify-between gap-2 text-[12px] text-muted tabular-nums">
               <span className="min-w-0 truncate">
@@ -379,19 +486,36 @@ export default function BusDetailsPage({
             </div>
           )}
 
-          {phase === "SIGNAL_LOST" && (
-            <p className="mt-0.5 text-[11px] text-muted">ETAs are last known</p>
+          {isScheduledNotLiveGps && (
+            <p className="mt-0.5 text-[11px] font-medium text-muted">
+              Scheduled · not live GPS
+            </p>
           )}
           {phase === "PARKED" && (
             <p className="mt-0.5 text-[11px] text-muted">
               Parked / not moving · ETAs unavailable
             </p>
           )}
-          {phase === "LIVE" && (bus.scheduleUnavailable || isUnmatched) && (
+          {isUnverifiedVehicle && phase !== "PARKED" && phase !== "NOT_IN_SERVICE" && (
             <p className="mt-0.5 text-[11px] text-muted tabular-nums">
-              Live · schedule unavailable · {Math.round(bus.speedKmh)} km/h
+              {bus.verificationCategory === "unknown_identity"
+                ? "Unknown identity · no trip, route, plate, or label"
+                : `Unverified · timetable unavailable · ${Math.round(bus.speedKmh)} km/h`}
             </p>
           )}
+          {phase !== "NOT_IN_SERVICE" &&
+            phase !== "PARKED" &&
+            isWaitingForNextGpsUpdate({
+              lastFeedCheckedAtMs: lastFetchAtMs,
+              busPingTsMs:
+                lifecycle.lastKnownTimestampMs || extractBusPingTimestampMs(bus),
+              nowMs: nowTickMs,
+              hasFeedError: feedError,
+            }) && (
+              <p className="mt-1 text-[11px] font-medium text-muted">
+                Waiting for the next GPS update from TGSRTC
+              </p>
+            )}
         </header>
 
         {/* Single Scroll Container + floating Jump to next stop button */}
@@ -453,7 +577,7 @@ export default function BusDetailsPage({
                 <button
                   type="button"
                   onClick={() => void loadStopsTimeline()}
-                  className="mt-2 inline-flex min-h-[40px] items-center gap-1.5 rounded-chip border border-line bg-surface px-3 text-[12px] font-semibold text-ink hover:bg-subtle"
+                  className="mt-2 inline-flex min-h-[44px] items-center gap-1.5 rounded-chip border border-line bg-surface px-4 text-[12px] font-semibold text-ink hover:bg-subtle"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   <span>Retry</span>
@@ -500,8 +624,8 @@ export default function BusDetailsPage({
           )}
         </div>
 
-        {/* Pinned 48px Notify CTA — removed for NOT_IN_SERVICE buses */}
-        {phase !== "NOT_IN_SERVICE" && (
+        {/* Pinned 48px Notify CTA — shown only for LIVE verified buses with a real ETA */}
+        {phase === "LIVE" && !isUnverifiedVehicle && bus.etaMinutes !== null && (
           <div className="shrink-0 border-t border-line bg-surface p-4">
             <button
               type="button"
@@ -520,12 +644,16 @@ export default function BusDetailsPage({
               ) : (
                 <>
                   <BellRing className="h-4 w-4" strokeWidth={2.2} />
-                  <span>Notify me when 5 mins away</span>
+                  <span>Alert while this tab is open</span>
                 </>
               )}
             </button>
           </div>
         )}
+        <FeedCheckedFooter
+          lastFetchAtMs={lastFetchAtMs}
+          isUpdatingFeed={isUpdatingFeed}
+        />
       </div>
 
       {/* Toast Feedback */}

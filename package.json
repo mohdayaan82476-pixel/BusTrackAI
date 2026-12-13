@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "npm run dev --workspace=smartbus-ai-frontend",
     "build": "npm run build --workspace=smartbus-ai-frontend",
+    "build:gtfs": "npm run build:gtfs --workspace=smartbus-ai-frontend",
     "start": "npm run start --workspace=smartbus-ai-frontend",
     "lint": "npm run lint --workspace=smartbus-ai-frontend"
   }

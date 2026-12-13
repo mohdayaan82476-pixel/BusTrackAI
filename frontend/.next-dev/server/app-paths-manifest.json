@@ -1,8 +1,5 @@
 {
   "/api/v1/buses/nearby/route": "app/api/v1/buses/nearby/route.js",
-  "/api/v1/config/maps/route": "app/api/v1/config/maps/route.js",
   "/api/v1/reports/route": "app/api/v1/reports/route.js",
-  "/api/v1/health/route": "app/api/v1/health/route.js",
-  "/api/v1/buses/[...id]/route": "app/api/v1/buses/[...id]/route.js",
   "/page": "app/page.js"
 }

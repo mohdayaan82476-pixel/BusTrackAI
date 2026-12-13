@@ -1,21 +1,27 @@
 "use client";
 
-import React, { memo } from "react";
+import { memo } from "react";
 import { BusTelemetry } from "@/types/transit";
 import { formatRouteTitle, formatStopName } from "@/lib/formatTransit";
+import { useSharedNow1s } from "@/lib/liveClock";
+import { computeBusLiveAgeSec, formatTickingAge } from "@/lib/liveLatency";
+import { useLocalCountdownEta } from "@/lib/localEta";
+import {
+  extractBusPingTimestampMs,
+  isWaitingForNextGpsUpdate,
+} from "@/lib/livePolling";
+import {
+  isUnverifiedVehicleCategory,
+  NO_PLATE_REPORTED,
+} from "@/lib/transitPlausibility";
 
 interface BusCardProps {
   bus: BusTelemetry;
   selected?: boolean;
   onClick: () => void;
   compact?: boolean;
-}
-
-function formatUpdatedAge(ageSec: number | null): string {
-  if (ageSec === null) return "Updated recently";
-  if (ageSec < 60) return `Updated ${ageSec}s ago`;
-  const mins = Math.max(1, Math.floor(ageSec / 60));
-  return `Updated ${mins}m ago`;
+  lastFetchAtMs?: number | null;
+  feedError?: boolean;
 }
 
 export const BusCard = memo(function BusCard({
@@ -23,20 +29,23 @@ export const BusCard = memo(function BusCard({
   selected = false,
   onClick,
   compact = false,
+  lastFetchAtMs = null,
+  feedError = false,
 }: BusCardProps) {
+  const now1sMs = useSharedNow1s();
   const routeLabel =
     (
+      bus.displayedName ||
       bus.routeNumber ||
       bus.vehiclePlate ||
-      bus.routeName ||
-      bus.id ||
-      "BUS"
-    ).trim() || "BUS";
+      (bus.id ? `ID ${bus.id}` : "ID")
+    ).trim() || "ID";
+  const plateLabel =
+    bus.plateDisplay?.trim() ||
+    bus.vehiclePlate?.trim() ||
+    NO_PLATE_REPORTED;
   const { title } = formatRouteTitle(bus.routeName, bus.origin, bus.destination);
-  const ageSec =
-    typeof bus.gpsAgeSeconds === "number"
-      ? Math.max(0, Math.round(bus.gpsAgeSeconds))
-      : null;
+  const ageSec = computeBusLiveAgeSec(bus, now1sMs);
 
   const serviceStatus =
     bus.serviceStatus ??
@@ -52,25 +61,36 @@ export const BusCard = memo(function BusCard({
   const isNotInService =
     category === "out_of_service" || serviceStatus === "not_in_service";
   const isParked = category === "parked" || serviceStatus === "parked";
-  const isUnverified = category === "unverified";
-  const isMovingGpsOnly = category === "moving_gps_only";
-  const isSignalLost = !isNotInService && !isUnverified && serviceStatus === "signal_lost";
+  const isUnverifiedVehicle = isUnverifiedVehicleCategory(category);
+  const isSignalLost =
+    !isNotInService && !isUnverifiedVehicle && serviceStatus === "signal_lost";
   const isUnmatched = bus.tripMatchMethod === "unmatched";
+  const isExactTripMatch =
+    !isUnverifiedVehicle &&
+    (bus.tripMatchMethod === "exact_trip_id" ||
+      bus.tripMatchMethod === "exact_trip_id_start_time");
+  const isScheduledNotLiveGps =
+    isExactTripMatch && (isSignalLost || isNotInService);
+  const nearestStopLabel =
+    bus.nearestStopName &&
+    typeof bus.nearestStopDistanceM === "number" &&
+    bus.nearestStopDistanceM <= 300
+      ? formatStopName(bus.nearestStopName)
+      : null;
 
   const showNextStop =
     !isNotInService &&
     !isParked &&
-    !isUnverified &&
-    !isMovingGpsOnly &&
+    !isUnverifiedVehicle &&
     !isUnmatched &&
+    !isScheduledNotLiveGps &&
     Boolean(bus.nextStop?.trim());
   const nextStopLabel = showNextStop ? formatStopName(bus.nextStop) : "";
 
   // Only show delay when exact match, in service, and |delay| <= 45 min
   const hasPlausibleDelay =
     !isNotInService &&
-    !isUnverified &&
-    !isMovingGpsOnly &&
+    !isUnverifiedVehicle &&
     !isUnmatched &&
     typeof bus.actualDelayMins === "number" &&
     Number.isFinite(bus.actualDelayMins) &&
@@ -92,56 +112,73 @@ export const BusCard = memo(function BusCard({
     }
   }
 
-  const etaLabel =
+  const etaPaused =
     isNotInService ||
     isParked ||
-    isUnverified ||
-    isMovingGpsOnly ||
-    bus.etaMinutes === null ||
-    !Number.isFinite(bus.etaMinutes)
+    isUnverifiedVehicle ||
+    isSignalLost;
+  const localEtaMins = useLocalCountdownEta(
+    `${bus.id}:${bus.nextStop || "next"}`,
+    etaPaused ? null : bus.etaMinutes,
+    bus.speedKmh,
+    etaPaused
+  );
+
+  const etaLabel =
+    etaPaused || localEtaMins === null
       ? "—"
-      : bus.etaMinutes <= 0
+      : localEtaMins <= 0
         ? "Arriving"
-        : `${Math.round(bus.etaMinutes)} min`;
+        : `in ${localEtaMins} min`;
 
   return (
     <button
       type="button"
       onClick={onClick}
-      className={`grid min-h-[88px] w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-x-3 gap-y-1.5 rounded-card border p-3 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
+      className={`grid min-h-[88px] w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-x-3 gap-y-1.5 rounded-card border p-3 text-left transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand ${
         selected
           ? "border-line border-l-[3px] border-l-brand bg-brand-tint"
-          : isNotInService || isUnverified || isParked
+          : isNotInService || isUnverifiedVehicle || isParked
             ? "border-line bg-subtle/50 hover:bg-subtle"
             : "border-line bg-surface hover:bg-subtle/60"
       } ${compact ? "w-[300px] min-w-[300px] max-w-[300px] shrink-0" : ""}`}
     >
-      {/* Row 1, Col 1: Brand route chip */}
+      {/* Row 1, Col 1: Route chip (auto-width, wraps cleanly up to 2 lines, no truncation) */}
       <div
-        className={`flex h-8 min-w-[56px] max-w-[96px] items-center justify-center rounded-chip px-1.5 font-bold leading-none tabular-nums ${
-          isNotInService || isUnverified || isParked
+        className={`inline-flex min-h-8 min-w-[56px] w-auto items-center justify-center rounded-chip px-2 py-1 text-center font-bold leading-[1.15] tabular-nums ${
+          compact ? "max-w-[116px]" : "max-w-[140px]"
+        } ${
+          isNotInService || isUnverifiedVehicle || isParked
             ? "bg-subtle border border-line text-muted"
             : "bg-brand text-white"
-        } ${routeLabel.length > 5 ? "text-[11px]" : "text-[14px]"}`}
+        } ${
+          routeLabel.length > 8
+            ? "text-[11px]"
+            : routeLabel.length > 5
+              ? "text-[12px]"
+              : "text-[14px]"
+        }`}
       >
-        <span className="truncate">{routeLabel}</span>
+        <span className="max-w-full break-words whitespace-normal leading-[1.15]">
+          {routeLabel}
+        </span>
       </div>
 
       {/* Row 1, Col 2: Origin -> Destination (14px semibold, max 2 lines) */}
       <div className="min-w-0 self-start">
         <p
           className={`max-h-[38px] overflow-hidden break-words text-[14px] font-semibold leading-[19px] ${
-            isNotInService || isUnverified ? "text-muted" : "text-ink"
+            isNotInService || isUnverifiedVehicle ? "text-muted" : "text-ink"
           }`}
         >
           {title}
         </p>
       </div>
 
-      {/* Row 1, Col 3: Right-aligned ETA */}
+      {/* Row 1, Col 3: Right-aligned local-countdown ETA */}
       <div className="self-start text-right">
         <span
-          className={`whitespace-nowrap text-[18px] font-bold leading-tight tabular-nums ${
+          className={`num-tick whitespace-nowrap text-[17px] font-bold leading-tight tabular-nums ${
             etaLabel === "—" ? "text-muted" : "text-ink"
           }`}
         >
@@ -150,40 +187,47 @@ export const BusCard = memo(function BusCard({
       </div>
 
       {/* Row 2: Next stop / neutral status note + single canonical status */}
-      <div className="col-span-3 flex items-center justify-between gap-2 pt-0.5">
+      <div className="col-span-3 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-0.5">
         <span className="min-w-0 truncate text-[12px] text-muted">
-          {isNotInService
-            ? "Out of service · trip data not updated"
-            : isParked
-              ? bus.activeReason || "Parked / not moving"
-              : isUnverified
-                ? bus.activeReason || "Unverified GPS"
-                : showNextStop
-                  ? `Next: ${nextStopLabel}`
-                  : isSignalLost
-                    ? "ETAs are last known"
-                    : isMovingGpsOnly || bus.scheduleUnavailable || isUnmatched
-                      ? "Schedule unavailable"
-                      : `${bus.distanceKm.toFixed(1)} km away`}
+          {isScheduledNotLiveGps
+            ? "Scheduled · not live GPS"
+            : isNotInService
+              ? "Out of service · trip data not updated"
+              : isParked
+                ? bus.activeReason || "Parked / not moving"
+                : isUnverifiedVehicle
+                  ? category === "unknown_identity"
+                    ? "Unknown identity · no trip, route, or plate"
+                    : category === "moving_gps_only"
+                      ? `Moving GPS-only · ${Math.round(bus.speedKmh)} km/h`
+                      : bus.activeReason || "Unverified GPS"
+                  : showNextStop
+                    ? `Next: ${nextStopLabel}`
+                    : isSignalLost
+                      ? "Signal lost"
+                      : bus.scheduleUnavailable || isUnmatched
+                        ? "Schedule unavailable"
+                        : `${bus.distanceKm.toFixed(1)} km away`}
         </span>
 
         <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[12px] font-semibold tabular-nums">
           {isNotInService ? (
-            <span className="text-muted">Out of service</span>
+            <span className="rounded-pill border border-line bg-subtle px-2 py-0.5 text-[11px] font-semibold text-muted">
+              {isScheduledNotLiveGps ? "Scheduled · not live GPS" : "Out of service"}
+            </span>
           ) : isParked ? (
-            <span className="text-muted">Parked</span>
-          ) : isUnverified ? (
-            <span className="text-delay">Unverified</span>
+            <span className="rounded-pill border border-line bg-subtle px-2 py-0.5 text-[11px] font-semibold text-muted">
+              Parked
+            </span>
+          ) : isUnverifiedVehicle ? (
+            <span className="rounded-pill border border-line bg-subtle px-2 py-0.5 text-[11px] font-semibold text-muted">
+              Unverified
+            </span>
           ) : isSignalLost ? (
             <span className="text-delay">Signal lost</span>
-          ) : isMovingGpsOnly ? (
-            <span className="inline-flex items-center gap-1 text-live">
-              <span className="h-1.5 w-1.5 rounded-full bg-live animate-pulse" />
-              <span>Moving (GPS only)</span>
-            </span>
           ) : (
             <span className="inline-flex items-center gap-1 text-live">
-              <span className="h-1.5 w-1.5 rounded-full bg-live animate-pulse" />
+              <span className="live-dot-pulse h-1.5 w-1.5 rounded-full bg-live" />
               <span>Scheduled in service</span>
             </span>
           )}
@@ -198,14 +242,40 @@ export const BusCard = memo(function BusCard({
         </span>
       </div>
 
-      {/* Row 3: Single-line meta */}
-      <div className="col-span-3 flex items-center whitespace-nowrap text-[12px] text-muted tabular-nums">
-        <span>
-          {!isNotInService && !isParked && (isMovingGpsOnly || isUnverified || isUnmatched)
-            ? `${Math.round(bus.speedKmh)} km/h · `
-            : ""}
-          {bus.distanceKm.toFixed(1)} km away · {formatUpdatedAge(ageSec)}
-        </span>
+      {/* Row 3: Authentic plate (or No plate reported) + distance + ticking real GPS position age + optional <=300m nearest stop */}
+      <div className="col-span-3 flex flex-col gap-0.5 text-[12px] text-muted tabular-nums">
+        <div className="num-tick flex flex-wrap items-baseline gap-x-1 gap-y-0.5 whitespace-normal break-words leading-snug">
+          <span
+            className={
+              plateLabel === NO_PLATE_REPORTED
+                ? "text-muted"
+                : "font-mono font-medium text-ink/80"
+            }
+          >
+            {plateLabel}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>{bus.distanceKm.toFixed(1)} km</span>
+          <span aria-hidden="true">·</span>
+          <span className="break-words">Updated {formatTickingAge(ageSec)}</span>
+        </div>
+        {nearestStopLabel && (
+          <span className="break-words leading-snug text-[11px] text-muted">
+            Last seen near {nearestStopLabel}
+          </span>
+        )}
+        {!isNotInService &&
+          !isParked &&
+          isWaitingForNextGpsUpdate({
+            lastFeedCheckedAtMs: lastFetchAtMs,
+            busPingTsMs: extractBusPingTimestampMs(bus),
+            nowMs: now1sMs,
+            hasFeedError: feedError,
+          }) && (
+            <span className="break-words leading-snug text-[11px] text-muted">
+              Waiting for the next GPS update from TGSRTC
+            </span>
+          )}
       </div>
     </button>
   );

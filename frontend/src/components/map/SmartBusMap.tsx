@@ -16,14 +16,43 @@ import { BusTelemetry, JourneyOption, LatLng } from "@/types/transit";
 import { HYDERABAD_CENTER } from "@/lib/mockTransitData";
 import { useMapsConfig } from "./MapsProvider";
 import { useTransit } from "@/context/TransitContext";
-import { useSmoothBusPositions } from "@/hooks/useSmoothBusPositions";
 import {
-  getCachedRoadRouteSync,
-  getRoadSnappedRoute,
+  buildPolylineMetrics,
+  extractRouteTrailSubpath,
+  ingestBusTelemetry,
   snapPointToRoadPath,
-} from "@/lib/roadRouting";
+  stepSmoothMotionEntry,
+  type SmoothMotionEntry,
+} from "@/lib/smoothMotionEngine";
+import { formatStopName } from "@/lib/formatTransit";
+import {
+  computeBusLiveAgeSec,
+  formatTickingAge,
+  recordMapDrawnPing,
+} from "@/lib/liveLatency";
+import { useSharedNow1s } from "@/lib/liveClock";
 
 export const BRAND_COLOR = "#C62828";
+export const UNVERIFIED_MARKER_COLOR = "#64748B";
+
+function isBusUnverifiedMarker(bus: BusTelemetry): boolean {
+  const cat = bus.verificationCategory;
+  if (
+    cat === "moving_gps_only" ||
+    cat === "unknown_identity" ||
+    cat === "unverified" ||
+    cat === "parked" ||
+    cat === "out_of_service"
+  ) {
+    return true;
+  }
+  return Boolean(
+    bus.isOutOfService ||
+      bus.isParked ||
+      bus.serviceStatus === "parked" ||
+      bus.serviceStatus === "not_in_service"
+  );
+}
 
 /**
  * Muted basemap style definitions (soft grey land, pale blue water, white roads; dark #1a1d21;
@@ -106,13 +135,20 @@ function haversineMeters(a: LatLng, b: LatLng): number {
 
 function getRouteBadgeLabel(bus: BusTelemetry): string {
   const clean = (
+    bus.displayedName ||
     bus.routeNumber ||
     bus.vehiclePlate ||
-    bus.routeName ||
-    bus.id ||
-    "BUS"
+    (bus.id ? `ID ${bus.id}` : "ID")
   ).trim();
-  return clean.length > 10 ? clean.slice(0, 10) : clean;
+  return clean.length > 12 ? clean.slice(0, 12) : clean;
+}
+
+interface PinDomRefs {
+  wrapper: HTMLDivElement;
+  root: HTMLDivElement;
+  arrow: HTMLSpanElement;
+  coastRing: HTMLDivElement;
+  estimatedTag: HTMLSpanElement;
 }
 
 function createPinDomElements(
@@ -120,19 +156,51 @@ function createPinDomElements(
   bearing: number,
   selected: boolean,
   hasSelection: boolean,
-  compact: boolean
-): { root: HTMLDivElement; arrow: HTMLSpanElement } {
+  compact: boolean,
+  isUnverified: boolean
+): PinDomRefs {
+  const markerBg = isUnverified ? UNVERIFIED_MARKER_COLOR : BRAND_COLOR;
+  const wrapper = document.createElement("div");
+  wrapper.className = "bus-marker-fade";
+  wrapper.style.position = "relative";
+  wrapper.style.display = "inline-flex";
+  wrapper.style.flexDirection = "column";
+  wrapper.style.alignItems = "center";
+  wrapper.style.justifyContent = "center";
+  wrapper.style.transform = "translateY(50%)";
+  wrapper.style.opacity = "0";
+  wrapper.style.pointerEvents = "auto";
+
+  // Faint dashed coasting ring (shown ONLY while coasting between pings)
+  const coastRing = document.createElement("div");
+  coastRing.style.position = "absolute";
+  coastRing.style.inset = "-5px";
+  coastRing.style.borderRadius = "999px";
+  coastRing.style.border = isUnverified
+    ? "1.5px dashed rgba(100, 116, 139, 0.55)"
+    : "1.5px dashed rgba(198, 40, 40, 0.55)";
+  coastRing.style.backgroundColor = isUnverified
+    ? "rgba(100, 116, 139, 0.06)"
+    : "rgba(198, 40, 40, 0.06)";
+  coastRing.style.pointerEvents = "none";
+  coastRing.style.display = "none";
+  wrapper.appendChild(coastRing);
+
   const root = document.createElement("div");
   root.setAttribute(
     "aria-label",
-    selected ? `Selected Bus ${routeLabel}` : `Bus ${routeLabel}`
+    selected
+      ? `Selected ${isUnverified ? "Unverified vehicle" : "Bus"} ${routeLabel}`
+      : `${isUnverified ? "Unverified vehicle" : "Bus"} ${routeLabel}`
   );
+  root.setAttribute("data-unverified", isUnverified ? "true" : "false");
+  root.style.position = "relative";
   root.style.display = "inline-flex";
   root.style.alignItems = "center";
   root.style.justifyContent = "center";
   root.style.gap = "4px";
   root.style.borderRadius = "999px";
-  root.style.backgroundColor = BRAND_COLOR;
+  root.style.backgroundColor = markerBg;
   root.style.color = "#FFFFFF";
   root.style.fontFamily = "var(--font-inter), Inter, sans-serif";
   root.style.fontWeight = "700";
@@ -140,7 +208,7 @@ function createPinDomElements(
   root.style.whiteSpace = "nowrap";
   root.style.cursor = "pointer";
   root.style.userSelect = "none";
-  root.style.transition = "transform 160ms ease, opacity 160ms ease";
+  root.style.transition = "transform 200ms ease, opacity 200ms ease";
 
   if (selected) {
     root.style.height = "32px";
@@ -149,15 +217,13 @@ function createPinDomElements(
     root.style.border = "2.5px solid #111827";
     root.style.boxShadow = "0 4px 12px rgba(17, 24, 39, 0.34)";
     root.style.opacity = "1";
-    root.style.transform = "translateY(50%) scale(1.06)";
   } else {
     root.style.height = compact ? "22px" : "26px";
     root.style.padding = compact ? "0 7px" : "0 9px";
     root.style.fontSize = compact ? "11px" : "12px";
     root.style.border = "1.5px solid #FFFFFF";
     root.style.boxShadow = "0 2px 6px rgba(17, 24, 39, 0.24)";
-    root.style.opacity = hasSelection ? "0.7" : "0.7";
-    root.style.transform = "translateY(50%)";
+    root.style.opacity = hasSelection ? "0.78" : "0.88";
   }
 
   const labelSpan = document.createElement("span");
@@ -169,7 +235,7 @@ function createPinDomElements(
   arrow.style.alignItems = "center";
   arrow.style.justifyContent = "center";
   arrow.style.transform = `rotate(${Math.round(bearing)}deg)`;
-  arrow.style.transition = "transform 280ms linear";
+  arrow.style.transition = "transform 220ms linear";
   arrow.style.willChange = "transform";
 
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -186,8 +252,26 @@ function createPinDomElements(
 
   root.appendChild(labelSpan);
   root.appendChild(arrow);
+  wrapper.appendChild(root);
 
-  return { root, arrow };
+  // Small "Estimated" tag visible ONLY while coasting
+  const estimatedTag = document.createElement("span");
+  estimatedTag.textContent = "Estimated";
+  estimatedTag.style.marginTop = "2px";
+  estimatedTag.style.padding = "1px 5px";
+  estimatedTag.style.borderRadius = "999px";
+  estimatedTag.style.backgroundColor = "rgba(17, 24, 39, 0.78)";
+  estimatedTag.style.color = "#F9FAFB";
+  estimatedTag.style.fontFamily = "var(--font-inter), Inter, sans-serif";
+  estimatedTag.style.fontSize = "9px";
+  estimatedTag.style.fontWeight = "600";
+  estimatedTag.style.lineHeight = "1.2";
+  estimatedTag.style.whiteSpace = "nowrap";
+  estimatedTag.style.pointerEvents = "none";
+  estimatedTag.style.display = "none";
+  wrapper.appendChild(estimatedTag);
+
+  return { wrapper, root, arrow, coastRing, estimatedTag };
 }
 
 /**
@@ -206,30 +290,37 @@ const RoutePolyline = memo(function RoutePolyline({
 
   useEffect(() => {
     if (!map || !mapsLibrary) return;
+    try {
+      if (!lineRef.current) {
+        lineRef.current = new mapsLibrary.Polyline({
+          strokeColor: color,
+          strokeOpacity: 0.96,
+          strokeWeight: 4,
+          geodesic: true,
+          zIndex: 10,
+        });
+      } else {
+        lineRef.current.setOptions({ strokeColor: color });
+      }
 
-    if (!lineRef.current) {
-      lineRef.current = new mapsLibrary.Polyline({
-        strokeColor: color,
-        strokeOpacity: 0.96,
-        strokeWeight: 4,
-        geodesic: true,
-        zIndex: 10,
-      });
-    } else {
-      lineRef.current.setOptions({ strokeColor: color });
-    }
-
-    if (path.length >= 2) {
-      lineRef.current.setPath(path);
-      lineRef.current.setMap(map);
-    } else {
-      lineRef.current.setMap(null);
+      if (path.length >= 2) {
+        lineRef.current.setPath(path);
+        lineRef.current.setMap(map);
+      } else {
+        lineRef.current.setMap(null);
+      }
+    } catch {
+      // Ignore transient Google Maps polyline errors
     }
   }, [map, mapsLibrary, path, color]);
 
   useEffect(() => {
     return () => {
-      lineRef.current?.setMap(null);
+      try {
+        lineRef.current?.setMap(null);
+      } catch {
+        // Ignore cleanup errors
+      }
       lineRef.current = null;
     };
   }, []);
@@ -460,6 +551,7 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
   showPolyline,
   forceEmeraldFocusMarker,
   compactMarkers,
+  maxMarkers = 400,
   signalLost = false,
   signalLostAgeLabel,
   onSelectBus,
@@ -470,87 +562,36 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
   showPolyline: boolean;
   forceEmeraldFocusMarker: boolean;
   compactMarkers: boolean;
+  maxMarkers?: number;
   signalLost?: boolean;
   signalLostAgeLabel?: string;
   onSelectBus?: (bus: BusTelemetry) => void;
 }) {
   const map = useMap();
   const markerLib = useMapsLibrary("marker");
-  const smoothPositions = useSmoothBusPositions(buses);
+  const mapsLib = useMapsLibrary("maps");
+  const now1sMs = useSharedNow1s();
 
   const onSelectBusRef = useRef(onSelectBus);
   onSelectBusRef.current = onSelectBus;
 
-  const [roadPath, setRoadPath] = useState<LatLng[]>(() => {
+  // Always use the bus's validated direction-aware GTFS shape (never connect stops with straight lines)
+  const roadPath = useMemo<LatLng[]>(() => {
     if (!showPolyline || !focusBus) return [];
-    return getCachedRoadRouteSync(focusBus.id) ?? focusBus.routePath;
-  });
+    if (focusBus.projectionSuppressed || focusBus.directionStatus === "suppressed") {
+      return [];
+    }
+    return focusBus.routePath && focusBus.routePath.length >= 2
+      ? focusBus.routePath
+      : [];
+  }, [showPolyline, focusBus]);
 
-  const lastRoutedRef = useRef<{
-    busId: string;
-    origin: LatLng;
-    nextStop: string;
-  } | null>(null);
   const lastFittedBusIdRef = useRef<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  // Fetch road-snapped polyline only on selected bus change or >200m displacement
   useEffect(() => {
     if (!showPolyline || !focusBus) {
-      abortRef.current?.abort();
-      lastRoutedRef.current = null;
       lastFittedBusIdRef.current = null;
-      setRoadPath([]);
-      return;
     }
-
-    const prev = lastRoutedRef.current;
-    const sameBus = prev?.busId === focusBus.id;
-    const sameStop = prev?.nextStop === focusBus.nextStop;
-    const movedMeters = prev
-      ? haversineMeters(prev.origin, { lat: focusBus.lat, lng: focusBus.lng })
-      : Infinity;
-
-    if (
-      sameBus &&
-      sameStop &&
-      movedMeters <= 200 &&
-      getCachedRoadRouteSync(focusBus.id)
-    ) {
-      return;
-    }
-
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    const immediate = getCachedRoadRouteSync(focusBus.id);
-    if (!sameBus) {
-      setRoadPath(immediate ?? focusBus.routePath);
-    }
-
-    const reqOrigin = { lat: focusBus.lat, lng: focusBus.lng };
-    const reqBusId = focusBus.id;
-    const reqNextStop = focusBus.nextStop;
-
-    void getRoadSnappedRoute(focusBus, controller.signal).then((path) => {
-      if (!controller.signal.aborted && path.length >= 2) {
-        if (getCachedRoadRouteSync(reqBusId)) {
-          lastRoutedRef.current = {
-            busId: reqBusId,
-            origin: reqOrigin,
-            nextStop: reqNextStop,
-          };
-        }
-        setRoadPath(path);
-      }
-    });
   }, [showPolyline, focusBus]);
 
   // Fit map bounds ONCE whenever a new bus is selected and route geometry is available
@@ -583,49 +624,43 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
     map.fitBounds(bounds, { top: 88, right: 56, bottom: 180, left: 56 });
   }, [map, showPolyline, focusBus, roadPath]);
 
-  const syncedFocus = useMemo(() => {
-    if (!showPolyline || !focusBus || roadPath.length < 2) {
-      return null;
-    }
-    const smooth = smoothPositions.get(focusBus.id);
-    const destStop =
-      focusBus.stops.length > 0
-        ? focusBus.stops[focusBus.stops.length - 1]
-        : null;
-    const arrivedByDist =
-      destStop !== null &&
-      haversineMeters({ lat: focusBus.lat, lng: focusBus.lng }, destStop) <= 40 &&
-      focusBus.speedKmh <= 5;
-    if (
-      focusBus.motionState === "arrived" ||
-      smooth?.motionState === "arrived" ||
-      arrivedByDist
-    ) {
-      const lockedPoint: LatLng = destStop
-        ? { lat: destStop.lat, lng: destStop.lng }
-        : roadPath[roadPath.length - 1];
-      return {
-        snappedPoint: lockedPoint,
-        remainingPath: [lockedPoint],
-        bearing: focusBus.bearing,
-      };
-    }
-    const rawPos: LatLng = {
-      lat: smooth?.lat ?? focusBus.lat,
-      lng: smooth?.lng ?? focusBus.lng,
-    };
-    const rawBearing = smooth?.bearing ?? focusBus.bearing;
-    return snapPointToRoadPath(rawPos, roadPath, rawBearing, 250);
-  }, [showPolyline, focusBus, roadPath, smoothPositions]);
-
   // Separate active selected bus from clustered unselected buses
   const effectiveSelectedId =
     selectedBusId ?? (forceEmeraldFocusMarker && focusBus ? focusBus.id : null);
+  const effectiveSelectedIdRef = useRef<string | null>(effectiveSelectedId);
+  effectiveSelectedIdRef.current = effectiveSelectedId;
 
-  const unselectedBuses = useMemo(
-    () => buses.filter((b) => b.id !== effectiveSelectedId),
-    [buses, effectiveSelectedId]
-  );
+  // Track viewport bounds so only in-view buses (up to maxMarkers) + selected bus are rendered, animated & trailed
+  const viewportBoundsRef = useRef<{
+    south: number;
+    west: number;
+    north: number;
+    east: number;
+  } | null>(null);
+  const [viewportVersion, setViewportVersion] = useState(0);
+
+  const unselectedBuses = useMemo(() => {
+    void viewportVersion;
+    const bounds = viewportBoundsRef.current;
+    const cap = Math.max(1, effectiveSelectedId ? maxMarkers - 1 : maxMarkers);
+    const out: BusTelemetry[] = [];
+    for (const b of buses) {
+      if (b.id === effectiveSelectedId) continue;
+      if (bounds) {
+        if (
+          b.lat < bounds.south ||
+          b.lat > bounds.north ||
+          b.lng < bounds.west ||
+          b.lng > bounds.east
+        ) {
+          continue;
+        }
+      }
+      out.push(b);
+      if (out.length >= cap) break;
+    }
+    return out;
+  }, [buses, effectiveSelectedId, maxMarkers, viewportVersion]);
 
   const selectedBusObj = useMemo(() => {
     if (!effectiveSelectedId) return null;
@@ -635,6 +670,88 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
     );
   }, [buses, effectiveSelectedId, focusBus]);
 
+  // Single imperative smooth-motion state store (shared across all markers + selected bus)
+  const motionStoreRef = useRef<Map<string, SmoothMotionEntry>>(new Map());
+  const roadPathRef = useRef<LatLng[]>(roadPath);
+  roadPathRef.current = roadPath;
+
+  useEffect(() => {
+    if (!map) return;
+    const syncBounds = () => {
+      const b = map.getBounds();
+      if (!b) return;
+      const sw = b.getSouthWest();
+      const ne = b.getNorthEast();
+      const latPad = Math.max(0.005, (ne.lat() - sw.lat()) * 0.12);
+      const lngPad = Math.max(0.005, (ne.lng() - sw.lng()) * 0.12);
+      viewportBoundsRef.current = {
+        south: sw.lat() - latPad,
+        west: sw.lng() - lngPad,
+        north: ne.lat() + latPad,
+        east: ne.lng() + lngPad,
+      };
+    };
+    syncBounds();
+    const idleListener = map.addListener("idle", () => {
+      syncBounds();
+      setViewportVersion((v) => v + 1);
+    });
+    const boundsListener = map.addListener("bounds_changed", syncBounds);
+    return () => {
+      idleListener.remove();
+      boundsListener.remove();
+    };
+  }, [map]);
+
+  // Keep a ref to wake the RAF glide/coast loop whenever fresh live telemetry arrives
+  const ensureRafRunningRef = useRef<(() => void) | null>(null);
+
+  // Ingest incoming telemetry snapshots into smoothMotionEngine (never snaps on normal pings)
+  useEffect(() => {
+    const nowPerf = performance.now();
+    const nowWall = Date.now();
+    const store = motionStoreRef.current;
+    const markersMap = markerMapRef.current;
+    const activeIds = new Set<string>();
+
+    const allBuses =
+      selectedBusObj && !buses.some((b) => b.id === selectedBusObj.id)
+        ? [...buses, selectedBusObj]
+        : buses;
+
+    for (const bus of allBuses) {
+      activeIds.add(bus.id);
+      const existing = store.get(bus.id);
+      const overridePath =
+        focusBus && focusBus.id === bus.id && roadPath.length >= 2
+          ? roadPath
+          : null;
+      const nextEntry = ingestBusTelemetry({
+        existing,
+        bus,
+        nowPerfMs: nowPerf,
+        nowWallMs: nowWall,
+        overrideRoutePath: overridePath,
+      });
+      store.set(bus.id, nextEntry);
+
+      // Keep imperative marker's bus payload fresh even when fleetMembershipKey didn't change
+      const existingMarker = markersMap.get(bus.id);
+      if (existingMarker) {
+        existingMarker.bus = bus;
+      }
+    }
+
+    for (const id of Array.from(store.keys())) {
+      if (!activeIds.has(id)) {
+        store.delete(id);
+      }
+    }
+
+    // Wake the RAF loop if it was previously paused inside a hidden/iframe transition
+    ensureRafRunningRef.current?.();
+  }, [buses, selectedBusObj, focusBus, roadPath]);
+
   // Imperative MarkerClusterer + AdvancedMarkerElement management for unselected buses
   const clustererRef = useRef<MarkerClusterer | null>(null);
   const markerMapRef = useRef<
@@ -642,12 +759,15 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
       string,
       {
         marker: google.maps.marker.AdvancedMarkerElement;
-        arrow: HTMLSpanElement;
-        root: HTMLDivElement;
+        dom: PinDomRefs;
         bus: BusTelemetry;
+        lastDrawnPingTsMs: number;
       }
     >
   >(new Map());
+  const fadeOutTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map()
+  );
 
   useEffect(() => {
     if (!map || !markerLib) return;
@@ -688,8 +808,11 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
 
     clustererRef.current = clusterer;
     const markersMap = markerMapRef.current;
+    const fadeTimers = fadeOutTimersRef.current;
 
     return () => {
+      for (const t of fadeTimers.values()) clearTimeout(t);
+      fadeTimers.clear();
       clusterer.clearMarkers();
       clusterer.setMap(null);
       clustererRef.current = null;
@@ -700,11 +823,14 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
     };
   }, [map, markerLib]);
 
-  // Reconcile clusterer markers only when the unselected bus fleet changes (not on 50ms animation ticks)
+  // Reconcile unselected markers in place with <240ms fade-in / fade-out
   const fleetMembershipKey = useMemo(
     () =>
       unselectedBuses
-        .map((b) => `${b.id}:${getRouteBadgeLabel(b)}`)
+        .map(
+          (b) =>
+            `${b.id}:${getRouteBadgeLabel(b)}:${isBusUnverifiedMarker(b) ? "u" : "v"}`
+        )
         .join("|") + `::comp=${compactMarkers ? 1 : 0}`,
     [unselectedBuses, compactMarkers]
   );
@@ -719,90 +845,704 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
     const currentBuses = unselectedBusesRef.current;
     const nextIds = new Set(currentBuses.map((b) => b.id));
     const store = markerMapRef.current;
+    const motionStore = motionStoreRef.current;
+    const fadeTimers = fadeOutTimersRef.current;
 
-    let changed = false;
+    const newlyAddedMarkers: google.maps.marker.AdvancedMarkerElement[] = [];
+    const toFadeRemove: string[] = [];
 
     for (const [id, entry] of store.entries()) {
       if (!nextIds.has(id)) {
-        entry.marker.map = null;
-        store.delete(id);
-        changed = true;
+        if (!fadeTimers.has(id)) {
+          entry.dom.wrapper.style.opacity = "0";
+          toFadeRemove.push(id);
+        }
+      } else if (fadeTimers.has(id)) {
+        clearTimeout(fadeTimers.get(id)!);
+        fadeTimers.delete(id);
+        entry.dom.wrapper.style.opacity = "1";
       }
+    }
+
+    for (const id of toFadeRemove) {
+      const timer = setTimeout(() => {
+        fadeTimers.delete(id);
+        const entry = store.get(id);
+        if (!entry) return;
+        try {
+          if (clustererRef.current === clusterer) {
+            clusterer.removeMarker(entry.marker);
+          }
+          entry.marker.map = null;
+        } catch {
+          // Ignore detached Google Maps marker cleanup errors
+        }
+        store.delete(id);
+      }, 220);
+      fadeTimers.set(id, timer);
     }
 
     for (const bus of currentBuses) {
+      const busIsUnverified = isBusUnverifiedMarker(bus);
       const existing = store.get(bus.id);
       if (existing) {
         existing.bus = bus;
+        existing.dom.root.style.backgroundColor = busIsUnverified
+          ? UNVERIFIED_MARKER_COLOR
+          : BRAND_COLOR;
+        existing.dom.root.setAttribute(
+          "data-unverified",
+          busIsUnverified ? "true" : "false"
+        );
         continue;
       }
       const routeLabel = getRouteBadgeLabel(bus);
-      const { root, arrow } = createPinDomElements(
+      const motion = motionStore.get(bus.id);
+      const initLat = motion?.currentLat ?? bus.lat;
+      const initLng = motion?.currentLng ?? bus.lng;
+      if (!Number.isFinite(initLat) || !Number.isFinite(initLng)) {
+        continue;
+      }
+      const initBearing = Number.isFinite(motion?.bearing)
+        ? motion!.bearing
+        : Number.isFinite(bus.bearing)
+          ? bus.bearing
+          : 0;
+      const dom = createPinDomElements(
         routeLabel,
-        bus.bearing,
+        initBearing,
         false,
-        true,
-        compactMarkers
+        Boolean(effectiveSelectedIdRef.current),
+        compactMarkers,
+        busIsUnverified
       );
-      const marker = new markerLib.AdvancedMarkerElement({
-        position: { lat: bus.lat, lng: bus.lng },
-        content: root,
-        zIndex: 10,
-      });
-      marker.addEventListener("gmp-click", () => {
-        const latest = store.get(bus.id)?.bus ?? bus;
-        onSelectBusRef.current?.(latest);
-      });
-      store.set(bus.id, { marker, arrow, root, bus });
-      changed = true;
+      try {
+        const marker = new markerLib.AdvancedMarkerElement({
+          position: { lat: initLat, lng: initLng },
+          content: dom.wrapper,
+          zIndex: 10,
+        });
+        marker.addEventListener("gmp-click", () => {
+          const latest = store.get(bus.id)?.bus ?? bus;
+          onSelectBusRef.current?.(latest);
+        });
+        store.set(bus.id, {
+          marker,
+          dom,
+          bus,
+          lastDrawnPingTsMs: 0,
+        });
+        newlyAddedMarkers.push(marker);
+
+        // Fade marker in smoothly on next animation frame (< 300ms)
+        requestAnimationFrame(() => {
+          dom.wrapper.style.opacity = "1";
+        });
+      } catch {
+        // Ignore transient Maps SDK initialization errors
+      }
     }
 
-    if (changed) {
-      clusterer.clearMarkers();
-      clusterer.addMarkers(Array.from(store.values()).map((e) => e.marker));
+    if (newlyAddedMarkers.length > 0) {
+      try {
+        clusterer.addMarkers(newlyAddedMarkers);
+      } catch {
+        // Ignore transient clusterer update errors
+      }
     }
   }, [map, markerLib, fleetMembershipKey, compactMarkers]);
 
-  // Update positions & headings smoothly at 20fps in place without recreating clusterer
+  // Imperative Selected Bus Marker (updated directly in the single shared 60fps RAF loop!)
+  const selectedMarkerRef = useRef<{
+    busId: string;
+    marker: google.maps.marker.AdvancedMarkerElement;
+    wrapper: HTMLDivElement;
+    coastRing: HTMLDivElement;
+    estimatedTag: HTMLSpanElement;
+    arrow: HTMLSpanElement | null;
+    ageBadge: HTMLSpanElement | null;
+    lastDrawnPingTsMs: number;
+  } | null>(null);
+
+  const selectedBusIdKey = selectedBusObj?.id ?? null;
+  const selectedRouteLabel = selectedBusObj
+    ? getRouteBadgeLabel(selectedBusObj)
+    : "";
+  const selectedIsUnverified = Boolean(
+    selectedBusObj && isBusUnverifiedMarker(selectedBusObj)
+  );
+  const selectedIsSignalLost = Boolean(
+    !selectedIsUnverified &&
+      (signalLost || selectedBusObj?.serviceStatus === "signal_lost")
+  );
+
+  // Create / recreate selected marker ONLY when selected bus ID, verification status, or signalLost mode changes
   useEffect(() => {
-    const store = markerMapRef.current;
-    for (const bus of unselectedBuses) {
-      const entry = store.get(bus.id);
-      if (!entry) continue;
-      entry.bus = bus;
-      const smooth = smoothPositions.get(bus.id);
-      const lat = smooth?.lat ?? bus.lat;
-      const lng = smooth?.lng ?? bus.lng;
-      const bearing = smooth?.bearing ?? bus.bearing;
-      entry.marker.position = { lat, lng };
-      entry.arrow.style.transform = `rotate(${Math.round(bearing)}deg)`;
-      entry.root.style.opacity = "0.7";
-    }
-  }, [unselectedBuses, smoothPositions]);
-
-  // Selected bus position & bearing
-  const selectedRender = useMemo(() => {
-    if (!selectedBusObj) return null;
-    const isFocus = focusBus?.id === selectedBusObj.id;
-    const smooth = smoothPositions.get(selectedBusObj.id);
-    let lat = smooth?.lat ?? selectedBusObj.lat;
-    let lng = smooth?.lng ?? selectedBusObj.lng;
-    let bearing = smooth?.bearing ?? selectedBusObj.bearing;
-
-    if (isFocus && syncedFocus) {
-      lat = syncedFocus.snappedPoint.lat;
-      lng = syncedFocus.snappedPoint.lng;
-      bearing = syncedFocus.bearing;
+    if (!map || !markerLib || !selectedBusObj || !selectedBusIdKey) {
+      if (selectedMarkerRef.current) {
+        selectedMarkerRef.current.marker.map = null;
+        selectedMarkerRef.current = null;
+      }
+      return;
     }
 
-    return { bus: selectedBusObj, lat, lng, bearing };
-  }, [selectedBusObj, focusBus?.id, smoothPositions, syncedFocus]);
+    if (selectedMarkerRef.current) {
+      selectedMarkerRef.current.marker.map = null;
+      selectedMarkerRef.current = null;
+    }
+
+    const motion = motionStoreRef.current.get(selectedBusObj.id);
+    const initLat = motion?.currentLat ?? selectedBusObj.lat;
+    const initLng = motion?.currentLng ?? selectedBusObj.lng;
+    const initBearing = motion?.bearing ?? selectedBusObj.bearing;
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "bus-marker-fade";
+    wrapper.style.position = "relative";
+    wrapper.style.display = "inline-flex";
+    wrapper.style.flexDirection = "column";
+    wrapper.style.alignItems = "center";
+    wrapper.style.transform = "translateY(50%)";
+    wrapper.style.opacity = "0";
+    wrapper.style.cursor = "pointer";
+
+    const coastRing = document.createElement("div");
+    coastRing.style.position = "absolute";
+    coastRing.style.top = "-6px";
+    coastRing.style.left = "-6px";
+    coastRing.style.right = "-6px";
+    coastRing.style.height = "44px";
+    coastRing.style.borderRadius = "999px";
+    coastRing.style.border = selectedIsUnverified
+      ? "2px dashed rgba(100, 116, 139, 0.65)"
+      : "2px dashed rgba(198, 40, 40, 0.65)";
+    coastRing.style.backgroundColor = selectedIsUnverified
+      ? "rgba(100, 116, 139, 0.08)"
+      : "rgba(198, 40, 40, 0.08)";
+    coastRing.style.pointerEvents = "none";
+    coastRing.style.display = "none";
+    wrapper.appendChild(coastRing);
+
+    let arrow: HTMLSpanElement | null = null;
+    let ageBadge: HTMLSpanElement | null = null;
+
+    if (selectedIsSignalLost) {
+      const pill = document.createElement("div");
+      pill.style.position = "relative";
+      pill.style.display = "inline-flex";
+      pill.style.alignItems = "center";
+      pill.style.gap = "6px";
+      pill.style.height = "32px";
+      pill.style.padding = "0 12px";
+      pill.style.borderRadius = "999px";
+      pill.style.border = "2px dashed #D97706";
+      pill.style.backgroundColor = "rgba(255, 255, 255, 0.96)";
+      pill.style.color = "#111827";
+      pill.style.fontFamily = "var(--font-inter), Inter, sans-serif";
+      pill.style.fontSize = "12px";
+      pill.style.fontWeight = "700";
+      pill.style.whiteSpace = "nowrap";
+      pill.style.boxShadow = "0 4px 12px rgba(17, 24, 39, 0.2)";
+
+      const lbl = document.createElement("span");
+      lbl.textContent = selectedRouteLabel;
+      pill.appendChild(lbl);
+
+      ageBadge = document.createElement("span");
+      ageBadge.style.fontSize = "11px";
+      ageBadge.style.fontWeight = "600";
+      ageBadge.style.color = "#B45309";
+      ageBadge.style.fontVariantNumeric = "tabular-nums";
+      ageBadge.textContent = signalLostAgeLabel
+        ? `Last seen ${signalLostAgeLabel}`
+        : "Signal lost";
+      pill.appendChild(ageBadge);
+      wrapper.appendChild(pill);
+    } else {
+      const pill = document.createElement("div");
+      pill.setAttribute("data-unverified", selectedIsUnverified ? "true" : "false");
+      pill.style.position = "relative";
+      pill.style.display = "inline-flex";
+      pill.style.alignItems = "center";
+      pill.style.gap = "6px";
+      pill.style.height = "32px";
+      pill.style.padding = "0 12px";
+      pill.style.borderRadius = "999px";
+      pill.style.backgroundColor = selectedIsUnverified
+        ? UNVERIFIED_MARKER_COLOR
+        : BRAND_COLOR;
+      pill.style.border = "2.5px solid #111827";
+      pill.style.color = "#FFFFFF";
+      pill.style.fontFamily = "var(--font-inter), Inter, sans-serif";
+      pill.style.fontSize = "13px";
+      pill.style.fontWeight = "700";
+      pill.style.whiteSpace = "nowrap";
+      pill.style.boxShadow = "0 4px 12px rgba(17, 24, 39, 0.34)";
+
+      const lbl = document.createElement("span");
+      lbl.textContent = selectedRouteLabel;
+      pill.appendChild(lbl);
+
+      arrow = document.createElement("span");
+      arrow.style.display = "inline-flex";
+      arrow.style.alignItems = "center";
+      arrow.style.justifyContent = "center";
+      arrow.style.transform = `rotate(${Math.round(initBearing)}deg)`;
+      arrow.style.transition = "transform 220ms linear";
+      arrow.style.willChange = "transform";
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("width", "11");
+      svg.setAttribute("height", "11");
+      svg.setAttribute("viewBox", "0 0 12 12");
+      svg.setAttribute("fill", "none");
+      const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      p.setAttribute("d", "M6 1L10.5 10.5L6 8.3L1.5 10.5L6 1Z");
+      p.setAttribute("fill", "#FFFFFF");
+      svg.appendChild(p);
+      arrow.appendChild(svg);
+      pill.appendChild(arrow);
+
+      wrapper.appendChild(pill);
+
+      // Subtle ticking "Updated Xs ago" pill under selected bus
+      ageBadge = document.createElement("span");
+      ageBadge.style.marginTop = "3px";
+      ageBadge.style.padding = "1px 6px";
+      ageBadge.style.borderRadius = "999px";
+      ageBadge.style.backgroundColor = "rgba(17, 24, 39, 0.82)";
+      ageBadge.style.color = "#FFFFFF";
+      ageBadge.style.fontFamily = "var(--font-inter), Inter, sans-serif";
+      ageBadge.style.fontSize = "10px";
+      ageBadge.style.fontWeight = "600";
+      ageBadge.style.fontVariantNumeric = "tabular-nums";
+      ageBadge.style.whiteSpace = "nowrap";
+      ageBadge.style.pointerEvents = "none";
+      wrapper.appendChild(ageBadge);
+    }
+
+    const estimatedTag = document.createElement("span");
+    estimatedTag.textContent = "Estimated";
+    estimatedTag.style.marginTop = "2px";
+    estimatedTag.style.padding = "1px 6px";
+    estimatedTag.style.borderRadius = "999px";
+    estimatedTag.style.backgroundColor = "rgba(180, 83, 9, 0.9)";
+    estimatedTag.style.color = "#FFFFFF";
+    estimatedTag.style.fontFamily = "var(--font-inter), Inter, sans-serif";
+    estimatedTag.style.fontSize = "9px";
+    estimatedTag.style.fontWeight = "700";
+    estimatedTag.style.whiteSpace = "nowrap";
+    estimatedTag.style.pointerEvents = "none";
+    estimatedTag.style.display = "none";
+    wrapper.appendChild(estimatedTag);
+
+    const marker = new markerLib.AdvancedMarkerElement({
+      map,
+      position: { lat: initLat, lng: initLng },
+      content: wrapper,
+      zIndex: 35,
+    });
+    marker.addEventListener("gmp-click", () => {
+      onSelectBusRef.current?.(selectedBusObj);
+    });
+
+    selectedMarkerRef.current = {
+      busId: selectedBusObj.id,
+      marker,
+      wrapper,
+      coastRing,
+      estimatedTag,
+      arrow,
+      ageBadge,
+      lastDrawnPingTsMs: 0,
+    };
+
+    requestAnimationFrame(() => {
+      wrapper.style.opacity = "1";
+    });
+
+    return () => {
+      marker.map = null;
+      if (selectedMarkerRef.current?.marker === marker) {
+        selectedMarkerRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    map,
+    markerLib,
+    selectedBusIdKey,
+    selectedRouteLabel,
+    selectedIsUnverified,
+    selectedIsSignalLost,
+  ]);
+
+  // Update the selected marker's ticking "Updated Xs ago" (+ optional nearest stop <= 300m) label once per second
+  useEffect(() => {
+    const sel = selectedMarkerRef.current;
+    if (!sel || !selectedBusObj || !sel.ageBadge) return;
+    const ageSec = computeBusLiveAgeSec(selectedBusObj, now1sMs);
+    const nearStop =
+      selectedBusObj.nearestStopName &&
+      typeof selectedBusObj.nearestStopDistanceM === "number" &&
+      selectedBusObj.nearestStopDistanceM <= 300
+        ? formatStopName(selectedBusObj.nearestStopName)
+        : null;
+    if (selectedIsSignalLost) {
+      const base =
+        ageSec !== null
+          ? `Last seen ${formatTickingAge(ageSec)}`
+          : signalLostAgeLabel
+            ? `Last seen ${signalLostAgeLabel}`
+            : "Signal lost";
+      sel.ageBadge.textContent = nearStop ? `${base} · near ${nearStop}` : base;
+    } else {
+      const base =
+        ageSec !== null ? `Updated ${formatTickingAge(ageSec)}` : "Live";
+      sel.ageBadge.textContent = nearStop
+        ? `${base} · Last seen near ${nearStop}`
+        : base;
+    }
+  }, [now1sMs, selectedBusObj, selectedIsSignalLost, signalLostAgeLabel]);
+
+  // ONE shared requestAnimationFrame loop (capped at 60 FPS, viewport-only + selected bus)
+  useEffect(() => {
+    let rafId = 0;
+    let running = false;
+    let lastFramePerf = 0;
+    const MIN_FRAME_INTERVAL_MS = 1000 / 60; // Cap at 60 FPS
+
+    const isInViewport = (lat: number, lng: number): boolean => {
+      const vb = viewportBoundsRef.current;
+      if (!vb) return true;
+      return (
+        lat >= vb.south && lat <= vb.north && lng >= vb.west && lng <= vb.east
+      );
+    };
+
+    const tick = (nowPerf: number) => {
+      if (typeof document !== "undefined" && document.hidden) {
+        running = false;
+        return;
+      }
+      rafId = requestAnimationFrame(tick);
+
+      if (nowPerf - lastFramePerf < MIN_FRAME_INTERVAL_MS) {
+        return;
+      }
+      lastFramePerf = nowPerf;
+
+      const nowWall = Date.now();
+      const motionStore = motionStoreRef.current;
+      const unselectedMarkers = markerMapRef.current;
+
+      // 1. Animate unselected markers ONLY when inside current viewport
+      for (const [id, entry] of unselectedMarkers.entries()) {
+        const motion = motionStore.get(id);
+        if (!motion) continue;
+        if (
+          !isInViewport(motion.currentLat, motion.currentLng) &&
+          !isInViewport(motion.targetLat, motion.targetLng)
+        ) {
+          continue;
+        }
+        try {
+          const frame = stepSmoothMotionEntry(motion, nowPerf, nowWall);
+          if (Number.isFinite(frame.lat) && Number.isFinite(frame.lng)) {
+            entry.marker.position = { lat: frame.lat, lng: frame.lng };
+          }
+          if (Number.isFinite(frame.bearing)) {
+            entry.dom.arrow.style.transform = `rotate(${Math.round(frame.bearing)}deg)`;
+          }
+          const showCoast = frame.isCoasting && !isBusUnverifiedMarker(entry.bus);
+          entry.dom.coastRing.style.display = showCoast ? "block" : "none";
+          entry.dom.estimatedTag.style.display = showCoast
+            ? "inline-block"
+            : "none";
+
+          if (frame.pingTsMs > 0 && entry.lastDrawnPingTsMs !== frame.pingTsMs) {
+            entry.lastDrawnPingTsMs = frame.pingTsMs;
+            recordMapDrawnPing(id, frame.pingTsMs, nowWall);
+          }
+        } catch {
+          // Ignore detached marker errors during map transitions
+        }
+      }
+
+      // 2. Always animate the selected bus smoothly in place
+      const sel = selectedMarkerRef.current;
+      if (sel) {
+        const motion = motionStore.get(sel.busId);
+        if (motion) {
+          try {
+            const frame = stepSmoothMotionEntry(motion, nowPerf, nowWall);
+            if (Number.isFinite(frame.lat) && Number.isFinite(frame.lng)) {
+              sel.marker.position = { lat: frame.lat, lng: frame.lng };
+            }
+            if (sel.arrow && Number.isFinite(frame.bearing)) {
+              sel.arrow.style.transform = `rotate(${Math.round(frame.bearing)}deg)`;
+            }
+            const showSelCoast = frame.isCoasting && motion.coastAllowed;
+            sel.coastRing.style.display = showSelCoast ? "block" : "none";
+            sel.estimatedTag.style.display = showSelCoast
+              ? "inline-block"
+              : "none";
+
+            if (frame.pingTsMs > 0 && sel.lastDrawnPingTsMs !== frame.pingTsMs) {
+              sel.lastDrawnPingTsMs = frame.pingTsMs;
+              recordMapDrawnPing(sel.busId, frame.pingTsMs, nowWall);
+            }
+          } catch {
+            // Ignore detached selected marker errors during map transitions
+          }
+        }
+      }
+    };
+
+    const startLoop = (force = false) => {
+      if (running) return;
+      if (!force && typeof document !== "undefined" && document.hidden) return;
+      running = true;
+      rafId = requestAnimationFrame(tick);
+    };
+
+    ensureRafRunningRef.current = () => {
+      startLoop(false);
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        if (rafId) cancelAnimationFrame(rafId);
+        running = false;
+      } else {
+        startLoop(true);
+      }
+    };
+
+    const handleResumeInteraction = () => {
+      if (!running) {
+        startLoop(true);
+      }
+    };
+
+    startLoop(true);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibility);
+      document.addEventListener("pointerdown", handleResumeInteraction, {
+        passive: true,
+      });
+      document.addEventListener("keydown", handleResumeInteraction, {
+        passive: true,
+      });
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", handleResumeInteraction);
+    }
+    return () => {
+      ensureRafRunningRef.current = null;
+      running = false;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibility);
+        document.removeEventListener("pointerdown", handleResumeInteraction);
+        document.removeEventListener("keydown", handleResumeInteraction);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", handleResumeInteraction);
+      }
+    };
+  }, []);
+
+  // Ping Trails (last 5-10 real pings) for selected bus + buses in view:
+  // - Matched buses with a GTFS route shape: grey, dashed polyline along the route shape, strictly UNDER the route line (zIndex 4 < 10). Never straight lines between pings.
+  // - Unmatched / unverified buses (or no valid route shape): grey dots only, zero connecting polylines.
+  const trailsMapRef = useRef<
+    Map<string, Array<google.maps.Polyline | google.maps.Circle>>
+  >(new Map());
+
+  useEffect(() => {
+    if (!map || !mapsLib) return;
+    const trailsMap = trailsMapRef.current;
+
+    const clearAllTrails = () => {
+      for (const overlays of trailsMap.values()) {
+        for (const ov of overlays) {
+          try {
+            ov.setMap(null);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+      }
+      trailsMap.clear();
+    };
+
+    clearAllTrails();
+
+    const vb = viewportBoundsRef.current;
+    const motionStore = motionStoreRef.current;
+    const MAX_TRAIL_BUSES = 20;
+    let trailCount = 0;
+
+    const candidates: BusTelemetry[] = [];
+    if (selectedBusObj) candidates.push(selectedBusObj);
+    for (const b of unselectedBuses) {
+      if (trailCount >= MAX_TRAIL_BUSES) break;
+      if (
+        vb &&
+        (b.lat < vb.south || b.lat > vb.north || b.lng < vb.west || b.lng > vb.east)
+      ) {
+        continue;
+      }
+      candidates.push(b);
+      trailCount++;
+    }
+
+    const TRAIL_GREY = "#6B7280";
+
+    for (const bus of candidates) {
+      const motion = motionStore.get(bus.id);
+      const rawPts =
+        motion && motion.trailPoints.length >= 2
+          ? motion.trailPoints.slice(-10)
+          : (bus.diagnostics?.lastPings ?? [])
+              .slice(-10)
+              .map((p) => ({ tsMs: p.tsUnix * 1000, lat: p.lat, lng: p.lng }));
+
+      if (rawPts.length === 0) continue;
+
+      // Filter consecutive points that actually moved (> 8m) so parked noise doesn't stack dots
+      const distinct: LatLng[] = [{ lat: rawPts[0].lat, lng: rawPts[0].lng }];
+      for (let i = 1; i < rawPts.length; i++) {
+        const pt = { lat: rawPts[i].lat, lng: rawPts[i].lng };
+        if (haversineMeters(distinct[distinct.length - 1], pt) >= 8) {
+          distinct.push(pt);
+        }
+      }
+
+      const isSelected = bus.id === effectiveSelectedId;
+      const candidateRoutePath =
+        focusBus && focusBus.id === bus.id && roadPath.length >= 2
+          ? roadPath
+          : bus.routePath;
+      const isSuppressed = Boolean(
+        bus.projectionSuppressed || bus.directionStatus === "suppressed"
+      );
+      const canProjectTrailOntoShape =
+        !isSuppressed &&
+        bus.verificationCategory !== "unknown_identity" &&
+        candidateRoutePath &&
+        candidateRoutePath.length >= 2;
+      const overlays: Array<google.maps.Polyline | google.maps.Circle> = [];
+
+      if (canProjectTrailOntoShape && distinct.length >= 2) {
+        const routeMetrics =
+          motion?.routeMetrics ?? buildPolylineMetrics(candidateRoutePath);
+
+        const shapeSubpath = extractRouteTrailSubpath(distinct, routeMetrics);
+        if (shapeSubpath && shapeSubpath.length >= 2) {
+          try {
+            const dashedLine = new mapsLib.Polyline({
+              map,
+              path: shapeSubpath,
+              strokeColor: TRAIL_GREY,
+              strokeOpacity: 0,
+              strokeWeight: isSelected ? 3 : 2.5,
+              geodesic: true,
+              clickable: false,
+              zIndex: 4, // Strictly under RoutePolyline (zIndex 10)
+              icons: [
+                {
+                  icon: {
+                    path: "M 0,-1 0,1",
+                    strokeColor: TRAIL_GREY,
+                    strokeOpacity: isSelected ? 0.78 : 0.52,
+                    strokeWeight: isSelected ? 2.5 : 2,
+                    scale: 2.5,
+                  },
+                  offset: "0",
+                  repeat: "12px",
+                },
+              ],
+            });
+            overlays.push(dashedLine);
+          } catch {
+            // Ignore transient polyline creation errors
+          }
+        }
+      }
+
+      // Unmatched / unverified buses (or matched buses whose pings don't align with a shape):
+      // Render fading grey dots ONLY — never straight connecting chords!
+      if (overlays.length === 0 && distinct.length >= 2) {
+        const total = distinct.length;
+        for (let i = 0; i < total; i++) {
+          const pt = distinct[i];
+          if (!Number.isFinite(pt.lat) || !Number.isFinite(pt.lng)) continue;
+          const progress = (i + 1) / total;
+          const fillOpacity = isSelected
+            ? 0.22 + progress * 0.56
+            : 0.16 + progress * 0.42;
+          try {
+            const dot = new mapsLib.Circle({
+              map,
+              center: pt,
+              radius: isSelected ? 16 : 12,
+              fillColor: TRAIL_GREY,
+              fillOpacity: Number(fillOpacity.toFixed(2)),
+              strokeOpacity: 0,
+              clickable: false,
+              zIndex: 4,
+            });
+            overlays.push(dot);
+          } catch {
+            // Ignore transient circle creation errors
+          }
+        }
+      }
+
+      if (overlays.length > 0) {
+        trailsMap.set(bus.id, overlays);
+      }
+    }
+
+    return clearAllTrails;
+  }, [
+    map,
+    mapsLib,
+    buses,
+    selectedBusObj,
+    unselectedBuses,
+    effectiveSelectedId,
+    focusBus,
+    roadPath,
+    viewportVersion,
+  ]);
+
+  const syncedFocus = useMemo(() => {
+    if (!showPolyline || !focusBus || roadPath.length < 2) {
+      return null;
+    }
+    // Never draw a route polyline for unmatched or unverified vehicles
+    if (
+      isBusUnverifiedMarker(focusBus) ||
+      focusBus.tripMatchMethod === "unmatched"
+    ) {
+      return null;
+    }
+    const motion = motionStoreRef.current.get(focusBus.id);
+    const rawPos: LatLng = {
+      lat: motion?.currentLat ?? focusBus.lat,
+      lng: motion?.currentLng ?? focusBus.lng,
+    };
+    const rawBearing = motion?.bearing ?? focusBus.bearing;
+    return snapPointToRoadPath(rawPos, roadPath, rawBearing, 250);
+  }, [showPolyline, focusBus, roadPath]);
 
   return (
     <>
       {showPolyline && focusBus && syncedFocus && (
         <>
-          <RoutePolyline path={syncedFocus.remainingPath} />
+          <RoutePolyline path={syncedFocus.remainingPath} color={BRAND_COLOR} />
           {focusBus.stops.map((stop) => (
             <AdvancedMarker
               key={stop.id}
@@ -814,52 +1554,6 @@ const SynchronizedBusAndRouteLayer = memo(function SynchronizedBusAndRouteLayer(
             </AdvancedMarker>
           ))}
         </>
-      )}
-
-      {selectedRender && (
-        <AdvancedMarker
-          key={`sel-${selectedRender.bus.id}`}
-          position={{ lat: selectedRender.lat, lng: selectedRender.lng }}
-          anchorPoint={AdvancedMarkerAnchorPoint.CENTER}
-          onClick={
-            onSelectBus ? () => onSelectBus(selectedRender.bus) : undefined
-          }
-          zIndex={30}
-        >
-          <div className="relative flex flex-col items-center">
-            {signalLost ? (
-              <div
-                aria-label={`Signal lost ${getRouteBadgeLabel(selectedRender.bus)}`}
-                className="inline-flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border-2 border-dashed border-[#D97706] bg-white/95 px-3 text-[12px] font-bold leading-none text-[#111827] opacity-85 shadow-float tabular-nums"
-              >
-                <span>{getRouteBadgeLabel(selectedRender.bus)}</span>
-                <span className="text-[11px] font-semibold text-[#B45309]">
-                  Last seen {signalLostAgeLabel ?? ""}
-                </span>
-              </div>
-            ) : (
-              <div
-                aria-label={`Selected Bus ${getRouteBadgeLabel(selectedRender.bus)}`}
-                style={{ backgroundColor: BRAND_COLOR }}
-                className="inline-flex h-8 scale-[1.06] items-center justify-center gap-1.5 whitespace-nowrap rounded-full border-[2.5px] border-[#111827] px-3 text-[13px] font-bold leading-none text-white shadow-float tabular-nums"
-              >
-                <span>{getRouteBadgeLabel(selectedRender.bus)}</span>
-                <span
-                  style={{
-                    transform: `rotate(${Math.round(selectedRender.bearing)}deg)`,
-                    transition: "transform 280ms linear",
-                    willChange: "transform",
-                  }}
-                  className="inline-flex items-center justify-center"
-                >
-                  <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
-                    <path d="M6 1L10.5 10.5L6 8.3L1.5 10.5L6 1Z" fill="#FFFFFF" />
-                  </svg>
-                </span>
-              </div>
-            )}
-          </div>
-        </AdvancedMarker>
       )}
     </>
   );
@@ -971,6 +1665,7 @@ function FallbackHyderabadMap({
         const isSelected =
           selectedBusId === bus.id ||
           (forceEmeraldFocusMarker && focusBus?.id === bus.id);
+        const busIsUnverified = isBusUnverifiedMarker(bus);
 
         return (
           <motion.button
@@ -980,9 +1675,12 @@ function FallbackHyderabadMap({
             animate={{ left: `${clampedX}%`, top: `${clampedY}%` }}
             transition={{ duration: 1.2, ease: "easeInOut" }}
             onClick={onSelectBus ? () => onSelectBus(bus) : undefined}
+            data-unverified={busIsUnverified ? "true" : "false"}
             style={{
-              backgroundColor: BRAND_COLOR,
-              opacity: isSelected ? 1 : 0.7,
+              backgroundColor: busIsUnverified
+                ? UNVERIFIED_MARKER_COLOR
+                : BRAND_COLOR,
+              opacity: isSelected ? 1 : 0.78,
             }}
             className={`absolute -translate-x-1/2 -translate-y-1/2 inline-flex items-center gap-1 whitespace-nowrap rounded-full font-bold text-white shadow-float tabular-nums ${
               isSelected
@@ -1064,7 +1762,7 @@ export const SmartBusMap = memo(function SmartBusMap(props: SmartBusMapProps) {
     forceEmeraldFocusMarker = false,
     showMissingKeyBanner = true,
     mapInstanceId = "smartbus-main-map",
-    maxMarkers = 45,
+    maxMarkers = 400,
     showControls = true,
     onRecenter,
     signalLost = false,
@@ -1085,23 +1783,25 @@ export const SmartBusMap = memo(function SmartBusMap(props: SmartBusMapProps) {
   const isDark = theme === "dark";
   const [mapTypeId, setMapTypeId] = useState<"roadmap" | "hybrid">("roadmap");
 
-  const visibleBuses = useMemo(() => {
-    const valid = buses.filter(
-      (b) => Number.isFinite(b.lat) && Number.isFinite(b.lng)
-    );
-    const sliced = valid.slice(0, maxMarkers);
+  const validBuses = useMemo(
+    () => buses.filter((b) => Number.isFinite(b.lat) && Number.isFinite(b.lng)),
+    [buses]
+  );
+
+  const fallbackBuses = useMemo(() => {
+    const sliced = validBuses.slice(0, maxMarkers);
     if (selectedBusId && !sliced.some((b) => b.id === selectedBusId)) {
-      const selected = valid.find((b) => b.id === selectedBusId);
+      const selected = validBuses.find((b) => b.id === selectedBusId);
       if (selected) return [...sliced.slice(0, maxMarkers - 1), selected];
     }
     return sliced;
-  }, [buses, maxMarkers, selectedBusId]);
+  }, [validBuses, maxMarkers, selectedBusId]);
 
   if (!hasUsableKey) {
     return (
       <FallbackHyderabadMap
         {...props}
-        buses={visibleBuses}
+        buses={fallbackBuses}
         center={safeCenter}
         zoom={safeZoom}
         showMissingKeyBanner={showMissingKeyBanner && configLoaded}
@@ -1142,12 +1842,13 @@ export const SmartBusMap = memo(function SmartBusMap(props: SmartBusMapProps) {
         <JourneyLegsOverlay journey={activeJourney} />
 
         <SynchronizedBusAndRouteLayer
-          buses={visibleBuses}
+          buses={validBuses}
           selectedBusId={selectedBusId}
           focusBus={focusBus}
           showPolyline={showPolyline}
           forceEmeraldFocusMarker={forceEmeraldFocusMarker}
           compactMarkers={compactMarkers}
+          maxMarkers={maxMarkers}
           signalLost={signalLost}
           signalLostAgeLabel={signalLostAgeLabel}
           onSelectBus={onSelectBus}

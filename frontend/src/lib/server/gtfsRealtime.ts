@@ -4,6 +4,7 @@ import {
   ActiveFilterFunnel,
   BusCategoryCounts,
   BusDiagnostics,
+  BusDirectionStatus,
   BusStop,
   BusTelemetry,
   BusVerificationCategory,
@@ -12,6 +13,8 @@ import {
   GpsOnlySampleBus,
   LatLng,
   PollLogEntry,
+  RawFeedEntitySnapshot,
+  UnknownIdentitySample,
   VehiclePingSample,
 } from "@/types/transit";
 import {
@@ -25,9 +28,14 @@ import {
   isNightServiceIST,
 } from "@/lib/server/etaEngine";
 import {
+  type CanonicalStopEntry,
   ensureGtfsStaticLoading,
+  evaluateMatchedTripDirection,
+  findNearestStaticStopWithinMeters,
+  getDirectionCandidatesForRoute,
   getGtfsStaticIfReady,
   GtfsStaticData,
+  resolveTripShapeAndStops,
 } from "@/lib/server/gtfsStatic";
 import {
   getPersistenceMode,
@@ -46,6 +54,7 @@ import {
   matchStaticTrip,
   MAX_SERVER_PING_HISTORY,
   MOVING_MIN_SPEED_KMH,
+  resolveVehicleIdentityAndPlate,
 } from "@/lib/transitPlausibility";
 import {
   ACTIVE_INTERVAL_MULTIPLIER,
@@ -65,7 +74,7 @@ import {
 } from "@/lib/snapshotStability";
 
 const DEFAULT_RT_BASE_URL = "https://maps.reclaim.city/tgsrtc/rt";
-const CACHE_TTL_MS = 10_000;
+const CACHE_TTL_MS = 8_000;
 const UPSTREAM_TIMEOUT_MS = 8_000;
 const RECENT_BUS_RETENTION_MS = 10 * 60_000;
 const VEHICLE_HISTORY_RETENTION_MS = 45 * 60_000; // Keep 45 min history for 30+ min depot stationary checks
@@ -109,6 +118,7 @@ export interface LiveFeedSnapshot {
   rawVehicleCount: number;
   hyderabadVehicleCount: number;
   categoryCounts: BusCategoryCounts;
+  hysteresisRetainedCount: number;
   fleetMedianPingIntervalSec: number;
   funnel: ActiveFilterFunnel;
   enrichedWithGtfs: boolean;
@@ -152,6 +162,7 @@ interface LiveRealtimeGlobalStore {
   sharedHistoryLoaded: boolean;
   fleetMedianPingIntervalSec: number;
   inFlight: Promise<LiveFeedResult> | null;
+  coldStartMs: number | null;
   lastError: string | null;
   lastAttemptAtMs: number | null;
   feedFetchStatus: FeedFetchStatus;
@@ -164,8 +175,7 @@ interface LiveRealtimeGlobalStore {
 const GLOBAL_KEY = "__SMARTBUS_GTFS_RT_V4__";
 
 function createProcessInstanceId(): string {
-  const rand = crypto.randomBytes(2).toString("hex");
-  return `pid-${process.pid}-${rand}`;
+  return `inst-${crypto.randomBytes(6).toString("hex")}`;
 }
 
 function getStore(): LiveRealtimeGlobalStore {
@@ -186,6 +196,7 @@ function getStore(): LiveRealtimeGlobalStore {
       sharedHistoryLoaded: false,
       fleetMedianPingIntervalSec: DEFAULT_FLEET_MEDIAN_PING_SEC,
       inFlight: null,
+      coldStartMs: null,
       lastError: null,
       lastAttemptAtMs: null,
       feedFetchStatus: "idle",
@@ -479,22 +490,30 @@ function recordVehiclePing(
   sample: VehiclePingSample,
   seenAtMs: number
 ): VehiclePingSample[] {
+  const stampedSample: VehiclePingSample = {
+    ...sample,
+    serverSeenAtMs: sample.serverSeenAtMs ?? seenAtMs,
+  };
   const existing = store.vehicleHistory.get(vehicleId);
   if (!existing) {
-    const pings = [sample];
+    const pings = [stampedSample];
     store.vehicleHistory.set(vehicleId, { pings, lastSeenAtMs: seenAtMs });
     return pings;
   }
 
   existing.lastSeenAtMs = seenAtMs;
   const last = existing.pings[existing.pings.length - 1];
-  if (!last || sample.tsUnix > last.tsUnix) {
-    existing.pings.push(sample);
+  if (!last || stampedSample.tsUnix > last.tsUnix) {
+    existing.pings.push(stampedSample);
     if (existing.pings.length > MAX_SERVER_PING_HISTORY) {
       existing.pings = existing.pings.slice(-MAX_SERVER_PING_HISTORY);
     }
-  } else if (sample.tsUnix === last.tsUnix) {
-    existing.pings[existing.pings.length - 1] = sample;
+  } else if (stampedSample.tsUnix === last.tsUnix) {
+    // Preserve the FIRST moment our server observed this ping timestamp
+    existing.pings[existing.pings.length - 1] = {
+      ...stampedSample,
+      serverSeenAtMs: last.serverSeenAtMs ?? stampedSample.serverSeenAtMs,
+    };
   }
   return existing.pings;
 }
@@ -510,6 +529,11 @@ function pruneVehicleHistory(store: LiveRealtimeGlobalStore, nowMs: number): voi
 interface RawVehicleCandidate {
   vp: GtfsRealtimeBindings.transit_realtime.IVehiclePosition;
   vehicleId: string;
+  rawVehicleId: string | null;
+  rawVehicleLabel: string | null;
+  rawLicensePlate: string | null;
+  rawTimestampUnix: number | null;
+  rawSpeedMs: number | null;
   lat: number;
   lng: number;
   gpsUpdatedAt: number | null;
@@ -570,11 +594,14 @@ function buildBusTelemetryFromFeed(
   let neverMovedOrDepot = 0;
   let inStationaryClusterCount = 0;
   let outOfServiceEnded = 0;
+  let directionSwitchedCount = 0;
+  let directionSuppressedCount = 0;
 
   const categoryCounts: BusCategoryCounts = {
     scheduledInService: 0,
     movingGpsOnly: 0,
     parked: 0,
+    unknownIdentity: 0,
     unverified: 0,
     outOfService: 0,
   };
@@ -584,6 +611,7 @@ function buildBusTelemetryFromFeed(
 
   const strictMovingSamplesPool: GpsOnlySampleBus[] = [];
   const otherGpsOnlySamplesPool: GpsOnlySampleBus[] = [];
+  const unknownIdentitySamplesPool: UnknownIdentitySample[] = [];
 
   const failedSamplesAge: FailedBusSample[] = [];
   const failedSamplesStationary: FailedBusSample[] = [];
@@ -604,10 +632,15 @@ function buildBusTelemetryFromFeed(
     }
     hyderabadVehicleCount++;
 
-    const vehicleId = vp.vehicle?.id?.trim() || entity.id?.trim() || "";
+    const rawVehicleId = vp.vehicle?.id?.trim() || null;
+    const rawVehicleLabel = vp.vehicle?.label?.trim() || null;
+    const rawLicensePlate = vp.vehicle?.licensePlate?.trim() || null;
+    const vehicleId = rawVehicleId || entity.id?.trim() || "";
     if (!vehicleId) continue;
 
     const rawVehicleTs = toNumber(vp.timestamp);
+    const rawTimestampUnix =
+      rawVehicleTs !== null && rawVehicleTs > 0 ? Math.floor(rawVehicleTs) : null;
     const gpsUpdatedAt =
       rawVehicleTs !== null && rawVehicleTs > 1_000_000_000
         ? Math.floor(rawVehicleTs)
@@ -645,6 +678,11 @@ function buildBusTelemetryFromFeed(
       candidates.set(vehicleId, {
         vp,
         vehicleId,
+        rawVehicleId,
+        rawVehicleLabel,
+        rawLicensePlate,
+        rawTimestampUnix,
+        rawSpeedMs,
         lat,
         lng,
         gpsUpdatedAt,
@@ -660,6 +698,8 @@ function buildBusTelemetryFromFeed(
       });
     }
   }
+
+  hyderabadVehicleCount = candidates.size;
 
   pruneVehicleHistory(store, fetchedAtMs);
 
@@ -691,6 +731,11 @@ function buildBusTelemetryFromFeed(
     const {
       vp,
       vehicleId,
+      rawVehicleId,
+      rawVehicleLabel,
+      rawLicensePlate,
+      rawTimestampUnix,
+      rawSpeedMs,
       lat,
       lng,
       gpsUpdatedAt,
@@ -755,29 +800,137 @@ function buildBusTelemetryFromFeed(
     const routeId =
       rtRouteId || (tripMatch.matched && staticTripEntry ? staticTripEntry.routeId : null);
     const staticRoute = routeId && gtfs ? gtfs.routes.get(routeId) : undefined;
-    const vehicleLabel =
-      vp.vehicle?.label?.trim() || vp.vehicle?.licensePlate?.trim() || "";
+    const hasExactTripAndRouteMatch = Boolean(tripMatch.matched && staticRoute);
 
-    const routeNumber =
-      staticRoute?.shortName || vehicleLabel || routeId || vehicleId;
+    // Strictly resolve authentic plate (license_plate -> label -> never hash/ID) & displayed name
+    const identity = resolveVehicleIdentityAndPlate({
+      vehicleId,
+      rawLicensePlate,
+      rawVehicleLabel,
+      rtTripId: tripId,
+      rtRouteId,
+      staticRouteShortName: staticRoute?.shortName ?? null,
+      tripMatched: hasExactTripAndRouteMatch,
+    });
 
-    const origin = staticRoute?.origin || "";
-    const destination = staticRoute?.destination || "";
+    const routeNumber = identity.displayedName;
+    const origin = hasExactTripAndRouteMatch ? staticRoute?.origin || "" : "";
+    const destination = hasExactTripAndRouteMatch ? staticRoute?.destination || "" : "";
     const routeName =
-      staticRoute?.longName ||
-      (origin && destination
-        ? `${origin} → ${destination}`
-        : vehicleLabel
-          ? `Bus ${vehicleLabel}`
-          : `Route ${routeNumber}`);
+      hasExactTripAndRouteMatch && staticRoute?.longName
+        ? staticRoute.longName
+        : origin && destination
+          ? `${origin} → ${destination}`
+          : identity.plate
+            ? `Vehicle ${identity.plate}`
+            : `Vehicle ${identity.displayedName}`;
     const serviceType = classifyServiceType(routeNumber, routeName);
 
     const tripUpdate = tripId && tripMatch.matched ? tripUpdates.get(tripId) : undefined;
+    const effectiveInterval =
+      busMedianSec !== null && busMedianSec > 0
+        ? busMedianSec
+        : fleetMedianPingIntervalSec;
+    const scheduledMaxAgeSec = Math.max(
+      ACTIVE_MIN_WINDOW_SEC,
+      ACTIVE_INTERVAL_MULTIPLIER * effectiveInterval
+    );
 
-    const canonicalStops =
-      routeId && gtfs ? gtfs.routeCanonicalStops.get(routeId) : undefined;
+    const routeFirstTripStartSec =
+      routeId && gtfs ? gtfs.routeFirstTripStartSec.get(routeId) ?? null : null;
+    const routeLastTripEndSec =
+      routeId && gtfs ? gtfs.routeLastTripEndSec.get(routeId) ?? null : null;
+
+    // Pre-classify before touching lazy GTFS route-data shards so parked, stale,
+    // out-of-service, and unverified vehicles don't pull all shards into memory at startup.
+    const prelimParked = evaluateParkedState({ pings });
+    const prelimDelaySecs = tripUpdate?.delaySeconds ?? null;
+    const prelimDelayMins =
+      prelimDelaySecs !== null ? Math.round(prelimDelaySecs / 60) : null;
+    const prelimDecision = evaluateBusPlausibility({
+      tripMatch,
+      rawDelayMins: prelimDelayMins,
+      routeFirstTripStartSec,
+      routeLastTripEndSec,
+      parked: prelimParked,
+      gpsAgeSeconds,
+      busPingTimestampsSec: pingTimestampsSec,
+      fleetMedianPingIntervalSec,
+      nowUnix,
+    });
+    const isStaleMatched =
+      gpsAgeSeconds !== null && gpsAgeSeconds > scheduledMaxAgeSec;
+    const shouldResolveRouteShape =
+      hasExactTripAndRouteMatch &&
+      !prelimDecision.isOutOfService &&
+      !prelimDecision.isParked &&
+      !clusterInfo.inStationaryCluster &&
+      !isStaleMatched;
+
+    let resolvedDirectionId: 0 | 1 | null = null;
+    let resolvedShapeId: string | null = null;
+    let resolvedShape: LatLng[] | null = null;
+    let canonicalStops: CanonicalStopEntry[] = [];
+    let directionStatus: BusDirectionStatus = "normal";
+    let projectionSuppressed = false;
+
+    if (shouldResolveRouteShape && tripId && gtfs) {
+      const tripGeo = resolveTripShapeAndStops(gtfs, tripId);
+      if (tripGeo) {
+        resolvedDirectionId = tripGeo.directionId;
+        resolvedShapeId = tripGeo.shapeId;
+        resolvedShape = tripGeo.shape;
+        canonicalStops = tripGeo.stops;
+
+        // Direction sanity check on exact-matched trips: if last 3+ pings (3+ min)
+        // move backwards > 150 m along trip shape, lazily test sibling shapes (within 50 m
+        // & forward) or suppress projection completely.
+        if (resolvedShape && resolvedShape.length >= 2) {
+          const dirEval = evaluateMatchedTripDirection({
+            pings,
+            tripShape: resolvedShape,
+            tripShapeId: resolvedShapeId,
+            siblingCandidates: () =>
+              routeId ? getDirectionCandidatesForRoute(gtfs, routeId, true) : [],
+          });
+          if (dirEval.status === "switched" && dirEval.switchedCandidate) {
+            directionStatus = "switched";
+            resolvedDirectionId = dirEval.switchedCandidate.directionId;
+            resolvedShapeId = dirEval.switchedCandidate.shapeId;
+            resolvedShape = dirEval.switchedCandidate.shape;
+            canonicalStops = dirEval.switchedCandidate.stops;
+            directionSwitchedCount++;
+          } else if (dirEval.status === "suppressed") {
+            directionStatus = "suppressed";
+            projectionSuppressed = true;
+            resolvedDirectionId = null;
+            resolvedShapeId = null;
+            resolvedShape = null;
+            canonicalStops = [];
+            directionSuppressedCount++;
+          }
+        }
+      }
+    }
+
+    // Never connect stops with straight lines when no valid GTFS shape exists
+    const routePath: LatLng[] =
+      resolvedShape && resolvedShape.length >= 2 ? resolvedShape : [];
+
+    const hasValidShape = routePath.length >= 2;
+    const shapeProjection =
+      hasValidShape && canonicalStops.length > 0 && gtfs
+        ? findNextStopIndexOnShape({
+            busPos: { lat, lng },
+            stops: canonicalStops
+              .map((c) => gtfs.stops.get(c.stopId))
+              .filter((x): x is NonNullable<typeof x> => Boolean(x)),
+            shape: routePath,
+          })
+        : { currentStopIndex: 0, busAlongMeters: null, stopAlongMeters: [] };
+
     const busStops: BusStop[] = [];
-    if (canonicalStops && gtfs && canonicalStops.length > 0) {
+    if (gtfs && canonicalStops.length > 0) {
       for (const entry of canonicalStops) {
         const st = gtfs.stops.get(entry.stopId);
         if (!st) continue;
@@ -789,32 +942,35 @@ function buildBusTelemetryFromFeed(
         });
       }
     }
-
-    const shapePath = routeId && gtfs ? gtfs.routeShapes.get(routeId) : undefined;
-    const routePath: LatLng[] =
-      shapePath && shapePath.length >= 2
-        ? shapePath
-        : busStops.length >= 2
-          ? busStops.map((s) => ({ lat: s.lat, lng: s.lng }))
-          : [{ lat, lng }];
-
-    const shapeProjection = findNextStopIndexOnShape({
-      busPos: { lat, lng },
-      stops: busStops,
-      shape: routePath.length >= 2 ? routePath : undefined,
-    });
     const currentStopIdx = shapeProjection.currentStopIndex;
 
     let bearing =
       rawBearing !== null ? Math.round(((rawBearing % 360) + 360) % 360) : 0;
-    if (rawBearing === null && busStops.length > currentStopIdx + 1) {
+    if (
+      rawBearing === null &&
+      shapeProjection.busAlongMeters !== null &&
+      busStops.length > currentStopIdx + 1
+    ) {
       const ahead = busStops[currentStopIdx + 1];
       bearing = calculateBearing(lat, lng, ahead.lat, ahead.lng);
     }
 
-    const nextStopObj = busStops[currentStopIdx] ?? null;
+    const nextStopObj =
+      shapeProjection.busAlongMeters !== null
+        ? (busStops[currentStopIdx] ?? null)
+        : null;
+    const alongDeltaMeters =
+      shapeProjection.busAlongMeters !== null &&
+      typeof shapeProjection.stopAlongMeters[currentStopIdx] === "number"
+        ? Math.max(0, shapeProjection.stopAlongMeters[currentStopIdx] - shapeProjection.busAlongMeters)
+        : null;
     const distToNextStopKm = nextStopObj
-      ? Number(haversineKm(lat, lng, nextStopObj.lat, nextStopObj.lng).toFixed(2))
+      ? Number(
+          (alongDeltaMeters !== null
+            ? alongDeltaMeters / 1000
+            : haversineKm(lat, lng, nextStopObj.lat, nextStopObj.lng)
+          ).toFixed(2)
+        )
       : 0;
 
     const nextStopTu = nextStopObj
@@ -825,41 +981,34 @@ function buildBusTelemetryFromFeed(
     const rawDelayMins =
       rawDelaySeconds !== null ? Math.round(rawDelaySeconds / 60) : null;
 
-    const parked = evaluateParkedState({
-      pings,
-      shape: routePath.length >= 2 ? routePath : undefined,
-    });
+    const parked =
+      routePath.length >= 2
+        ? evaluateParkedState({
+            pings,
+            shape: routePath,
+          })
+        : prelimParked;
 
-    const routeFirstTripStartSec =
-      routeId && gtfs ? gtfs.routeFirstTripStartSec.get(routeId) ?? null : null;
-    const routeLastTripEndSec =
-      routeId && gtfs ? gtfs.routeLastTripEndSec.get(routeId) ?? null : null;
-
-    const decision = evaluateBusPlausibility({
-      tripMatch,
-      rawDelayMins,
-      routeFirstTripStartSec,
-      routeLastTripEndSec,
-      parked,
-      gpsAgeSeconds,
-      busPingTimestampsSec: pingTimestampsSec,
-      fleetMedianPingIntervalSec,
-      nowUnix,
-    });
+    const decision =
+      routePath.length >= 2 || rawDelayMins !== prelimDelayMins
+        ? evaluateBusPlausibility({
+            tripMatch,
+            rawDelayMins,
+            routeFirstTripStartSec,
+            routeLastTripEndSec,
+            parked,
+            gpsAgeSeconds,
+            busPingTimestampsSec: pingTimestampsSec,
+            fleetMedianPingIntervalSec,
+            nowUnix,
+          })
+        : prelimDecision;
 
     // Determine the single canonical verificationCategory for this Hyderabad vehicle
     let verificationCategory: BusVerificationCategory;
     let activeReason: string;
-    const effectiveInterval =
-      busMedianSec !== null && busMedianSec > 0
-        ? busMedianSec
-        : fleetMedianPingIntervalSec;
-    const scheduledMaxAgeSec = Math.max(
-      ACTIVE_MIN_WINDOW_SEC,
-      ACTIVE_INTERVAL_MULTIPLIER * effectiveInterval
-    );
 
-    if (tripMatch.matched) {
+    if (hasExactTripAndRouteMatch) {
       if (decision.isOutOfService) {
         verificationCategory = "out_of_service";
         outOfServiceEnded++;
@@ -893,7 +1042,7 @@ function buildBusTelemetryFromFeed(
         activeReason = `Matched static trip ${tripId} (${tripMatch.matchMethod})`;
       }
     } else {
-      // GPS-only (no static trip match)
+      // Unmatched vehicle (no exact static trip + route match)
       recordBreakdownEntry(allGpsOnlyBreakdown, {
         gpsAgeSeconds,
         speedKmh,
@@ -901,7 +1050,25 @@ function buildBusTelemetryFromFeed(
         inStationaryCluster: clusterInfo.inStationaryCluster,
       });
 
-      if (strictMoving.isStrictMoving) {
+      if (identity.isUnknownIdentity) {
+        verificationCategory = "unknown_identity";
+        activeReason = "Unknown identity (no trip, no route, no license_plate or label)";
+        unknownIdentitySamplesPool.push({
+          vehicleId: rawVehicleId,
+          vehicleLabel: rawVehicleLabel,
+          licensePlate: rawLicensePlate,
+          tripId,
+          routeId: rtRouteId,
+          startTime: rtStartTime,
+          startDate: rtStartDate,
+          lat: Number(lat.toFixed(6)),
+          lng: Number(lng.toFixed(6)),
+          speedMps: rawSpeedMs !== null ? Number(rawSpeedMs.toFixed(2)) : null,
+          speedKmh,
+          timestampUnix: rawTimestampUnix,
+          timestampIST: rawTimestampUnix ? formatNowIstTime(rawTimestampUnix * 1000) : null,
+        });
+      } else if (strictMoving.isStrictMoving) {
         verificationCategory = "moving_gps_only";
         activeReason = strictMoving.reason;
         recordBreakdownEntry(movingGpsOnlyBreakdown, {
@@ -1000,6 +1167,9 @@ function buildBusTelemetryFromFeed(
       case "parked":
         categoryCounts.parked++;
         break;
+      case "unknown_identity":
+        categoryCounts.unknownIdentity++;
+        break;
       case "unverified":
         categoryCounts.unverified++;
         break;
@@ -1008,29 +1178,34 @@ function buildBusTelemetryFromFeed(
         break;
     }
 
-    // Build BusTelemetry object for verified buses (scheduled, moving_gps_only, out_of_service,
-    // matched parked) and for unverified buses (capped later for API transport when toggled on)
+    // Verified bucket: ONLY exact trip+route matched Scheduled vehicles (plus matched out_of_service/parked).
+    // Unknown identity AND all GPS-only vehicles (moving_gps_only, unverified, unmatched parked)
+    // go into unverifiedPool so they stay hidden by default until "Show unverified vehicles" is enabled.
     const isVerifiedBucket =
       verificationCategory === "scheduled_in_service" ||
-      verificationCategory === "moving_gps_only" ||
       verificationCategory === "out_of_service" ||
-      (verificationCategory === "parked" && tripMatch.matched);
+      (verificationCategory === "parked" && hasExactTripAndRouteMatch);
 
     const isUnverifiedCandidate =
+      verificationCategory === "moving_gps_only" ||
+      verificationCategory === "unknown_identity" ||
       verificationCategory === "unverified" ||
-      (verificationCategory === "parked" && !tripMatch.matched);
+      (verificationCategory === "parked" && !hasExactTripAndRouteMatch);
 
     const scheduleUnavailable =
       verificationCategory === "moving_gps_only" ||
+      verificationCategory === "unknown_identity" ||
       verificationCategory === "unverified" ||
-      (!tripMatch.matched && verificationCategory !== "out_of_service");
+      (!hasExactTripAndRouteMatch && verificationCategory !== "out_of_service");
 
     const resolvedStatusNote =
-      verificationCategory === "unverified"
+      verificationCategory === "unknown_identity"
         ? `${UNVERIFIED_NOTE} (${activeReason})`
-        : verificationCategory === "moving_gps_only"
-          ? SCHEDULE_UNAVAILABLE_NOTE
-          : decision.statusNote;
+        : verificationCategory === "unverified"
+          ? `${UNVERIFIED_NOTE} (${activeReason})`
+          : verificationCategory === "moving_gps_only"
+            ? `${UNVERIFIED_NOTE} (${SCHEDULE_UNAVAILABLE_NOTE})`
+            : decision.statusNote;
 
     const isActuallyMoving =
       verificationCategory === "moving_gps_only" ||
@@ -1039,6 +1214,7 @@ function buildBusTelemetryFromFeed(
         speedKmh >= MOVING_MIN_SPEED_KMH);
 
     const tripUpdateArrivalUnix =
+      !projectionSuppressed &&
       verificationCategory === "scheduled_in_service" &&
       decision.allowEtas &&
       isActuallyMoving
@@ -1046,9 +1222,10 @@ function buildBusTelemetryFromFeed(
         : null;
 
     const etaMinutes =
+      !projectionSuppressed &&
       verificationCategory === "scheduled_in_service" &&
       decision.allowEtas &&
-      tripMatch.matched &&
+      hasExactTripAndRouteMatch &&
       isActuallyMoving &&
       (nextStopObj !== null || tripUpdateArrivalUnix !== null)
         ? computeEtaMinutes({
@@ -1070,13 +1247,13 @@ function buildBusTelemetryFromFeed(
         ? { severity: "on_time" as const, statusLabel: "Out of service" }
         : verificationCategory === "parked"
           ? { severity: "on_time" as const, statusLabel: "Parked" }
-          : verificationCategory === "unverified"
+          : verificationCategory === "unknown_identity" ||
+              verificationCategory === "unverified" ||
+              verificationCategory === "moving_gps_only"
             ? { severity: "on_time" as const, statusLabel: "Unverified" }
-            : verificationCategory === "moving_gps_only"
-              ? { severity: "on_time" as const, statusLabel: "Moving (GPS only)" }
-              : actualDelayMins !== null
-                ? classifyDelay(actualDelayMins)
-                : { severity: "on_time" as const, statusLabel: "Scheduled in service" };
+            : actualDelayMins !== null
+              ? classifyDelay(actualDelayMins)
+              : { severity: "on_time" as const, statusLabel: "Scheduled in service" };
 
     const scheduledStartIST =
       verificationCategory === "scheduled_in_service" && decision.allowScheduledTimes
@@ -1088,6 +1265,7 @@ function buildBusTelemetryFromFeed(
         : null;
 
     const nextStopName =
+      !projectionSuppressed &&
       verificationCategory === "scheduled_in_service" &&
       decision.allowNextStop &&
       nextStopObj?.name
@@ -1108,8 +1286,7 @@ function buildBusTelemetryFromFeed(
         ? Number((currentStopIdx / (busStops.length - 1)).toFixed(3))
         : 0;
 
-    const vehiclePlate =
-      vp.vehicle?.licensePlate?.trim() || vp.vehicle?.label?.trim() || "";
+    const vehiclePlate = identity.plate;
 
     const resolvedServiceStatus =
       verificationCategory === "out_of_service"
@@ -1126,6 +1303,27 @@ function buildBusTelemetryFromFeed(
         : resolvedServiceStatus === "signal_lost"
           ? ("signal_lost" as const)
           : ("live" as const);
+
+    const rawFeedEntity: RawFeedEntitySnapshot = {
+      vehicleId: rawVehicleId,
+      vehicleLabel: rawVehicleLabel,
+      licensePlate: rawLicensePlate,
+      tripId,
+      routeId: rtRouteId,
+      startTime: rtStartTime,
+      startDate: rtStartDate,
+      latitude: Number(lat.toFixed(6)),
+      longitude: Number(lng.toFixed(6)),
+      bearing: rawBearing !== null ? Number(rawBearing.toFixed(1)) : null,
+      speedMps: rawSpeedMs !== null ? Number(rawSpeedMs.toFixed(2)) : null,
+      speedKmh,
+      timestampUnix: rawTimestampUnix,
+      timestampIST: rawTimestampUnix ? formatNowIstTime(rawTimestampUnix * 1000) : null,
+      displayedName: identity.displayedName,
+      displayedNameSource: identity.displayedNameSource,
+      plateDisplay: identity.plateDisplay,
+      plateSource: identity.plateSource,
+    };
 
     const diagnostics: BusDiagnostics = {
       vehicleId,
@@ -1149,24 +1347,35 @@ function buildBusTelemetryFromFeed(
       busMedianPingIntervalSec: decision.busMedianPingIntervalSec,
       fleetMedianPingIntervalSec: decision.fleetMedianPingIntervalSec,
       liveThresholdSec: decision.liveThresholdSec,
+      rawFeedEntity,
     };
+
+    const nearestStaticStop = findNearestStaticStopWithinMeters(
+      gtfs,
+      lat,
+      lng,
+      300
+    );
 
     const bus: BusTelemetry = {
       id: vehicleId,
       routeNumber,
       routeName,
-      origin: origin || (busStops[0]?.name ?? ""),
-      destination: destination || (lastStopObj?.name ?? ""),
+      origin: origin || (hasExactTripAndRouteMatch ? busStops[0]?.name ?? "" : ""),
+      destination:
+        destination || (hasExactTripAndRouteMatch ? lastStopObj?.name ?? "" : ""),
       corridor:
         serviceType === "pushpak"
           ? "Pushpak Airport"
           : origin && destination
             ? `${origin} – ${destination}`
-            : verificationCategory === "moving_gps_only"
-              ? "Moving (GPS only)"
-              : verificationCategory === "unverified"
-                ? "Unverified GPS"
-                : "Hyderabad TGSRTC",
+            : verificationCategory === "unknown_identity"
+              ? "Unknown identity"
+              : verificationCategory === "moving_gps_only"
+                ? "Moving (GPS only)"
+                : verificationCategory === "unverified"
+                  ? "Unverified GPS"
+                  : "Hyderabad TGSRTC",
       lat,
       lng,
       bearing,
@@ -1177,11 +1386,22 @@ function buildBusTelemetryFromFeed(
       distanceKm: distToNextStopKm,
       etaMinutes,
       delayMinutes,
-      statusLabel,
+      statusLabel:
+        verificationCategory === "unknown_identity" ||
+        verificationCategory === "moving_gps_only" ||
+        verificationCategory === "unverified"
+          ? "Unverified"
+          : statusLabel,
       severity,
       nextStop: nextStopName,
+      nearestStopName: nearestStaticStop ? nearestStaticStop.name : null,
+      nearestStopDistanceM: nearestStaticStop ? nearestStaticStop.distanceM : null,
       occupancy: mapOccupancyStatus(vp.occupancyStatus),
       vehiclePlate,
+      displayedName: identity.displayedName,
+      displayedNameSource: identity.displayedNameSource,
+      plateDisplay: identity.plateDisplay,
+      plateSource: identity.plateSource,
       routePath,
       stops: busStops,
       pathProgress,
@@ -1194,11 +1414,23 @@ function buildBusTelemetryFromFeed(
       scheduledStartIST,
       scheduledEndIST,
       hasTripUpdate: Boolean(
-        tripUpdate && verificationCategory === "scheduled_in_service" && decision.allowEtas
+        !projectionSuppressed &&
+          tripUpdate &&
+          verificationCategory === "scheduled_in_service" &&
+          decision.allowEtas
       ),
       tripId,
       routeId,
+      directionId: resolvedDirectionId,
+      shapeId: resolvedShapeId,
+      hasShape: routePath.length >= 2 && resolvedShapeId !== null,
+      directionStatus,
+      projectionSuppressed,
       serverTimestampMs: fetchedAtMs,
+      serverFirstSeenPingMs:
+        pings.length > 0
+          ? pings[pings.length - 1].serverSeenAtMs ?? fetchedAtMs
+          : fetchedAtMs,
       lifecycleState,
       serviceStatus: resolvedServiceStatus,
       statusNote: resolvedStatusNote,
@@ -1230,18 +1462,20 @@ function buildBusTelemetryFromFeed(
     }
   }
 
-  // Sort unverified pool by most recent ping first and cap stored objects for API efficiency
+  // Sort unverified pool: moving GPS-only first, then unknown identity, then unverified, then parked
+  const unvPriority = (cat?: BusVerificationCategory): number => {
+    if (cat === "moving_gps_only") return 0;
+    if (cat === "unknown_identity") return 1;
+    if (cat === "unverified") return 2;
+    return 3;
+  };
   unverifiedPool.sort((a, b) => {
-    const aUnv = a.verificationCategory === "unverified" ? 0 : 1;
-    const bUnv = b.verificationCategory === "unverified" ? 0 : 1;
-    if (aUnv !== bUnv) return aUnv - bUnv;
+    const pDiff = unvPriority(a.verificationCategory) - unvPriority(b.verificationCategory);
+    if (pDiff !== 0) return pDiff;
     return (a.gpsAgeSeconds ?? 999999) - (b.gpsAgeSeconds ?? 999999);
   });
   const unverifiedBuses = unverifiedPool.slice(0, MAX_STORED_UNVERIFIED);
 
-  // Pick 10 random GPS-only buses: prioritize strict Moving (GPS only) buses,
-  // and if fewer than 10 qualify, fill remaining slots with random GPS-only buses
-  // showing their exact verification reason so the list is always verifiable.
   const gpsOnlySamples: GpsOnlySampleBus[] =
     strictMovingSamplesPool.length >= 10
       ? pickRandomSamples(strictMovingSamplesPool, 10)
@@ -1252,6 +1486,11 @@ function buildBusTelemetryFromFeed(
             10 - strictMovingSamplesPool.length
           ),
         ];
+
+  const unknownIdentitySamples: UnknownIdentitySample[] = pickRandomSamples(
+    unknownIdentitySamplesPool,
+    10
+  );
 
   const failedSamples: FailedBusSample[] = [
     ...failedSamplesStationary.slice(0, 2),
@@ -1269,7 +1508,10 @@ function buildBusTelemetryFromFeed(
   const funnel: ActiveFilterFunnel = {
     rawFeed: rawVehicleCount,
     afterHyderabad: hyderabadVehicleCount,
-    afterActive: categoryCounts.scheduledInService + categoryCounts.movingGpsOnly,
+    afterActive: categoryCounts.scheduledInService,
+    hysteresisRetained: 0,
+    directionSwitchedCount,
+    directionSuppressedCount,
     categoryCounts,
     noTripIdInVp,
     tripIdMissingInTu,
@@ -1280,6 +1522,7 @@ function buildBusTelemetryFromFeed(
     outOfServiceEnded,
     gpsOnlyBreakdown,
     gpsOnlySamples,
+    unknownIdentitySamples,
     failedSamples,
   };
 
@@ -1472,15 +1715,19 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
           scheduledInService: built.categoryCounts.scheduledInService,
           movingGpsOnly: built.categoryCounts.movingGpsOnly,
           parked: built.categoryCounts.parked,
+          unknownIdentity: built.categoryCounts.unknownIdentity,
           unverified: built.categoryCounts.unverified,
           outOfService: built.categoryCounts.outOfService,
-          finalAfterHysteresis: store.lastGood.buses.length,
+          hysteresisRetained: store.lastGood.hysteresisRetainedCount,
+          finalAfterHysteresis: store.lastGood.buses.filter(
+            (b) => b.verificationCategory === "scheduled_in_service"
+          ).length,
         },
       });
       return { ok: true, snapshot: staleSnapshot };
     }
 
-    // Apply 3-missed-poll hysteresis so verified buses never vanish on a single missed poll
+    // Apply 3-missed-poll hysteresis so verified Scheduled buses never vanish on a single missed poll
     const hyst = applyBusHysteresis({
       previous: store.activeRegistry,
       incoming: built.buses,
@@ -1491,30 +1738,19 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
     const finalBuses = hyst.buses;
     const finalById = new Map<string, BusTelemetry>(built.busesById);
     let scheduledAfterHyst = 0;
-    let movingAfterHyst = 0;
-    let outSvcAfterHyst = 0;
-    let matchedParkedAfterHyst = 0;
+    let hysteresisRetainedCount = 0;
 
     for (const b of finalBuses) {
       finalById.set(b.id, b);
       if (b.verificationCategory === "scheduled_in_service") scheduledAfterHyst++;
-      else if (b.verificationCategory === "moving_gps_only") movingAfterHyst++;
-      else if (b.verificationCategory === "out_of_service") outSvcAfterHyst++;
-      else if (b.verificationCategory === "parked") matchedParkedAfterHyst++;
+      if ((b.missedPollCount ?? 0) > 0) hysteresisRetainedCount++;
     }
 
-    const unmatchedParkedCount = Math.max(
-      0,
-      built.categoryCounts.parked -
-        built.buses.filter((b) => b.verificationCategory === "parked").length
-    );
-
-    const finalCategoryCounts: BusCategoryCounts = {
-      scheduledInService: scheduledAfterHyst,
-      movingGpsOnly: movingAfterHyst,
-      parked: unmatchedParkedCount + matchedParkedAfterHyst,
-      unverified: built.categoryCounts.unverified,
-      outOfService: outSvcAfterHyst,
+    // Keep categoryCounts strictly from the SAME poll so:
+    // sum(categoryCounts) === built.hyderabadVehicleCount ALWAYS holds.
+    // Hysteresis-retained buses are reported separately in hysteresisRetained / hysteresisRetainedCount.
+    const samePollCategoryCounts: BusCategoryCounts = {
+      ...built.categoryCounts,
     };
 
     const snapshot: LiveFeedSnapshot = {
@@ -1526,18 +1762,23 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
       feedHeaderTimestampSec: built.feedHeaderTimestampSec,
       rawVehicleCount: built.rawVehicleCount,
       hyderabadVehicleCount: built.hyderabadVehicleCount,
-      categoryCounts: finalCategoryCounts,
+      categoryCounts: samePollCategoryCounts,
+      hysteresisRetainedCount,
       fleetMedianPingIntervalSec: built.fleetMedianPingIntervalSec,
       funnel: {
         ...built.funnel,
-        afterActive: scheduledAfterHyst + movingAfterHyst,
-        categoryCounts: finalCategoryCounts,
+        afterActive: samePollCategoryCounts.scheduledInService,
+        hysteresisRetained: hysteresisRetainedCount,
+        categoryCounts: samePollCategoryCounts,
       },
       enrichedWithGtfs: Boolean(gtfs),
       stale: false,
       lastError: tuErrorNote,
     };
 
+    if (store.coldStartMs === null) {
+      store.coldStartMs = Math.max(1, Date.now() - vpStart);
+    }
     store.lastGood = snapshot;
     store.lastError = tuErrorNote;
 
@@ -1581,30 +1822,41 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
       funnel: {
         rawFeed: built.rawVehicleCount,
         afterHyderabad: built.hyderabadVehicleCount,
-        scheduledInService: finalCategoryCounts.scheduledInService,
-        movingGpsOnly: finalCategoryCounts.movingGpsOnly,
-        parked: finalCategoryCounts.parked,
-        unverified: finalCategoryCounts.unverified,
-        outOfService: finalCategoryCounts.outOfService,
-        finalAfterHysteresis: scheduledAfterHyst + movingAfterHyst,
+        scheduledInService: samePollCategoryCounts.scheduledInService,
+        movingGpsOnly: samePollCategoryCounts.movingGpsOnly,
+        parked: samePollCategoryCounts.parked,
+        unknownIdentity: samePollCategoryCounts.unknownIdentity,
+        unverified: samePollCategoryCounts.unverified,
+        outOfService: samePollCategoryCounts.outOfService,
+        hysteresisRetained: hysteresisRetainedCount,
+        finalAfterHysteresis: scheduledAfterHyst,
       },
     });
 
     return { ok: true, snapshot };
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    console.error("[GTFS-RT] Live feed poll error:", rawMessage);
     const vpDuration = Date.now() - vpStart;
+    let safeMessage = "Live transit feed temporarily unavailable";
     if (err instanceof FeedFetchError) {
       store.feedFetchStatus = err.statusKind;
       store.httpStatus = err.httpStatus;
       store.responseBytes = err.responseBytes;
       store.egressBlocked = err.egressBlocked;
+      if (err.statusKind === "timeout") {
+        safeMessage = "Live transit feed timed out";
+      } else if (err.egressBlocked) {
+        safeMessage = "Live transit feed egress blocked";
+      } else if (err.httpStatus) {
+        safeMessage = `Live transit feed returned HTTP ${err.httpStatus}`;
+      }
       store.lastVehiclePositionsMeta = {
         httpStatus: err.httpStatus,
         bytes: err.responseBytes,
         entityCount: 0,
         durationMs: err.durationMs || vpDuration,
-        error: message,
+        error: safeMessage,
       };
     } else {
       store.feedFetchStatus = "network_error";
@@ -1615,10 +1867,10 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
         bytes: null,
         entityCount: 0,
         durationMs: vpDuration,
-        error: message,
+        error: safeMessage,
       };
     }
-    store.lastError = message;
+    store.lastError = safeMessage;
 
     const failNowMs = Date.now();
     const seq = ++store.pollSeq;
@@ -1629,7 +1881,7 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
       instanceId: store.instanceId,
       pingHistorySize: store.vehicleHistory.size,
       accepted: false,
-      rejectionReason: message,
+      rejectionReason: safeMessage,
       staleServed: Boolean(store.lastGood),
       vehiclePositions: {
         httpStatus: store.lastVehiclePositionsMeta.httpStatus,
@@ -1637,7 +1889,7 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
         entityCount: 0,
         durationMs: store.lastVehiclePositionsMeta.durationMs,
         fromCache: false,
-        error: message,
+        error: safeMessage,
       },
       tripUpdates: {
         httpStatus: store.lastTripUpdatesMeta?.httpStatus ?? null,
@@ -1645,7 +1897,9 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
         entityCount: store.lastTripUpdatesMeta?.entityCount ?? 0,
         durationMs: store.lastTripUpdatesMeta?.durationMs ?? 0,
         fromCache: false,
-        error: store.lastTripUpdatesMeta?.error ?? null,
+        error: store.lastTripUpdatesMeta?.error
+          ? "Trip updates temporarily unavailable"
+          : null,
       },
       funnel: {
         rawFeed: store.lastGood?.rawVehicleCount ?? 0,
@@ -1653,11 +1907,14 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
         scheduledInService: store.lastGood?.categoryCounts.scheduledInService ?? 0,
         movingGpsOnly: store.lastGood?.categoryCounts.movingGpsOnly ?? 0,
         parked: store.lastGood?.categoryCounts.parked ?? 0,
+        unknownIdentity: store.lastGood?.categoryCounts.unknownIdentity ?? 0,
         unverified: store.lastGood?.categoryCounts.unverified ?? 0,
         outOfService: store.lastGood?.categoryCounts.outOfService ?? 0,
+        hysteresisRetained: store.lastGood?.hysteresisRetainedCount ?? 0,
         finalAfterHysteresis:
-          (store.lastGood?.categoryCounts.scheduledInService ?? 0) +
-          (store.lastGood?.categoryCounts.movingGpsOnly ?? 0),
+          store.lastGood?.buses.filter(
+            (b) => b.verificationCategory === "scheduled_in_service"
+          ).length ?? 0,
       },
     });
 
@@ -1665,14 +1922,14 @@ async function performUpstreamRefresh(store: LiveRealtimeGlobalStore): Promise<L
       const staleSnapshot: LiveFeedSnapshot = {
         ...store.lastGood,
         stale: true,
-        lastError: message,
+        lastError: safeMessage,
       };
       return { ok: true, snapshot: staleSnapshot };
     }
 
     return {
       ok: false,
-      error: message,
+      error: safeMessage,
       egressBlocked: store.egressBlocked,
     };
   } finally {
@@ -1706,13 +1963,27 @@ export async function getLiveTransitSnapshot(): Promise<LiveFeedResult> {
     };
   }
 
-  // Trigger single deduplicated background refresh if none is active
+  // Trigger single deduplicated upstream refresh if none is active
   if (!store.inFlight) {
     store.inFlight = performUpstreamRefresh(store);
   }
 
-  // Stale-while-revalidate: callers with a valid lastGood snapshot never wait or get empty results
+  // Fresh-first with fast SWR fallback: wait up to 2.5s for the in-flight refresh
+  // (upstream usually finishes in 350-600ms) so callers get fresh pings immediately
+  // instead of waiting an entire extra client poll cycle; fall back to lastGood if slow.
   if (store.lastGood) {
+    const FAST_FRESH_WAIT_MS = 2_500;
+    const raceResult = await Promise.race<LiveFeedResult | "timeout">([
+      store.inFlight,
+      new Promise<"timeout">((resolve) =>
+        setTimeout(() => resolve("timeout"), FAST_FRESH_WAIT_MS)
+      ),
+    ]);
+
+    if (raceResult !== "timeout") {
+      return raceResult;
+    }
+
     return {
       ok: true,
       snapshot: {
@@ -1782,10 +2053,12 @@ export function getLiveFeedHealthMeta(): {
   feedHeaderTimestampIso: string | null;
   vehicleCount: number;
   categoryCounts: BusCategoryCounts;
+  hysteresisRetainedCount: number;
   rawVehicleCount: number;
   hyderabadVehicleCount: number;
   fleetMedianPingIntervalSec: number;
   feedAgeSeconds: number | null;
+  coldStartMs: number | null;
   lastPollAt: string | null;
   lastError: string | null;
   stale: boolean;
@@ -1802,6 +2075,7 @@ export function getLiveFeedHealthMeta(): {
     scheduledInService: 0,
     movingGpsOnly: 0,
     parked: 0,
+    unknownIdentity: 0,
     unverified: 0,
     outOfService: 0,
   };
@@ -1822,10 +2096,12 @@ export function getLiveFeedHealthMeta(): {
       feedHeaderTimestampIso: null,
       vehicleCount: 0,
       categoryCounts: emptyCategoryCounts,
+      hysteresisRetainedCount: 0,
       rawVehicleCount: 0,
       hyderabadVehicleCount: 0,
       fleetMedianPingIntervalSec: store.fleetMedianPingIntervalSec,
       feedAgeSeconds: null,
+      coldStartMs: store.coldStartMs,
       lastPollAt: store.lastAttemptAtMs
         ? new Date(store.lastAttemptAtMs).toISOString()
         : null,
@@ -1859,13 +2135,14 @@ export function getLiveFeedHealthMeta(): {
       snap.feedHeaderTimestampSec !== null
         ? new Date(snap.feedHeaderTimestampSec * 1000).toISOString()
         : null,
-    vehicleCount:
-      snap.categoryCounts.scheduledInService + snap.categoryCounts.movingGpsOnly,
+    vehicleCount: snap.categoryCounts.scheduledInService,
     categoryCounts: snap.categoryCounts,
+    hysteresisRetainedCount: snap.hysteresisRetainedCount,
     rawVehicleCount: snap.rawVehicleCount,
     hyderabadVehicleCount: snap.hyderabadVehicleCount,
     fleetMedianPingIntervalSec: snap.fleetMedianPingIntervalSec,
     feedAgeSeconds,
+    coldStartMs: store.coldStartMs,
     lastPollAt: new Date(snap.fetchedAtMs).toISOString(),
     lastError: store.lastError,
     stale:

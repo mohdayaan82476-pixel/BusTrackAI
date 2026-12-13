@@ -26,8 +26,8 @@ import {
   fetchBusDetailsWithOutcome,
   fetchCrowdReports,
   fetchNearbyBuses,
+  fetchRouteLiveBuses,
   submitCrowdReport,
-  subscribeLiveBuses,
   type TransitPipelineCounts,
 } from "@/lib/api";
 
@@ -37,6 +37,19 @@ import {
   shouldAcceptClientDrop,
 } from "@/lib/snapshotStability";
 import { classifyTransitCategory } from "@/lib/formatTransit";
+import { recordClientReceivedBuses } from "@/lib/liveLatency";
+import {
+  busMatchesRouteKey,
+  computeNewestPingTsMs,
+  createStablePollScheduler,
+  extractBusPingTimestampMs,
+  getLivePollingDiagnosticsSnapshot,
+  POLL_BASE_INTERVAL_MS,
+  POLL_MAX_BACKOFF_MS,
+  recordLivePollFetch,
+  type StablePollScheduler,
+  updateLivePollingTimerState,
+} from "@/lib/livePolling";
 
 const WATCHED_BUSES_STORAGE_KEY = "smartbus_watched_buses_v1";
 const THEME_STORAGE_KEY = "smartbus_theme_v1";
@@ -63,6 +76,7 @@ interface TransitContextValue {
   dataSource: "live_tgsrtc" | "simulator" | "offline";
   loadingLiveFeed: boolean;
   isUpdatingFeed: boolean;
+  isOffline: boolean;
   feedError: boolean;
   feedErrorReason: string | null;
   pipelineCounts: TransitPipelineCounts | null;
@@ -74,7 +88,9 @@ interface TransitContextValue {
   lastFetchStatus: string;
   lastClientError: string | null;
   lastFetchAt: string | null;
+  lastFetchAtMs: number | null;
   retryLiveFeed: () => Promise<void>;
+  checkForUpdatesNow: () => Promise<void>;
   selectedBusId: string | null;
   setSelectedBusId: (id: string | null) => void;
   pinnedBus: BusTelemetry | null;
@@ -102,6 +118,9 @@ interface TransitContextValue {
   getBusById: (id: string) => BusTelemetry | undefined;
   refreshNearbyAt: (lat: number, lng: number, radiusKm?: number) => Promise<void>;
   ensureBusInList: (bus: BusTelemetry) => void;
+  upsertBusesInFleet: (incoming: BusTelemetry[]) => void;
+  activeRouteKey: string | null;
+  setActiveRouteKey: (routeKey: string | null) => void;
   activeArrivalBanner: ArrivalBannerState | null;
   dismissArrivalBanner: () => void;
   signalToastMessage: string | null;
@@ -162,6 +181,7 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
   >("live_tgsrtc");
   const [loadingLiveFeed, setLoadingLiveFeed] = useState(true);
   const [isUpdatingFeed, setIsUpdatingFeed] = useState(false);
+  const [isOffline, setIsOffline] = useState(false);
   const [feedError, setFeedError] = useState(false);
   const [feedErrorReason, setFeedErrorReason] = useState<string | null>(null);
   const [pipelineCounts, setPipelineCounts] =
@@ -174,7 +194,12 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
   const [lastFetchStatus, setLastFetchStatus] = useState<string>("Loading...");
   const [lastClientError, setLastClientError] = useState<string | null>(null);
   const [lastFetchAt, setLastFetchAt] = useState<string | null>(null);
-  const [wsConnected, setWsConnected] = useState(false);
+  const [lastFetchAtMs, setLastFetchAtMs] = useState<number | null>(null);
+  const searchAreaRef = useRef({
+    lat: DEFAULT_HYDERABAD_LAT,
+    lng: DEFAULT_HYDERABAD_LON,
+    radiusKm: DEFAULT_RADIUS_KM,
+  });
 
   // Stable selection strictly keyed by vehicleId (never auto-selected by polls)
   const [selectedBusId, setSelectedBusIdState] = useState<string | null>(null);
@@ -208,11 +233,94 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [voiceLanguage, setVoiceLanguage] = useState<VoiceLanguage>("EN");
 
+  const [activeRouteKey, setActiveRouteKeyState] = useState<string | null>(null);
+  const activeRouteKeyRef = useRef<string | null>(null);
+  const lastMergeDiscardReasonRef = useRef<string | null>(null);
+  const schedulerRef = useRef<StablePollScheduler | null>(null);
+
+  const setActiveRouteKey = useCallback((routeKey: string | null) => {
+    const normalized = routeKey?.trim() || null;
+    activeRouteKeyRef.current = normalized;
+    setActiveRouteKeyState(normalized);
+    if (normalized) {
+      // Trigger an immediate refresh if no buses for this route are in the local map yet
+      const hasMatch = Array.from(busesMapRef.current.values()).some((b) =>
+        busMatchesRouteKey(b, normalized)
+      );
+      if (!hasMatch) {
+        schedulerRef.current?.triggerNow();
+      }
+    }
+  }, []);
+
   const setSelectedBusId = useCallback((id: string | null) => {
     selectedBusIdRef.current = id;
     setSelectedBusIdState(id);
     selectedMissingSinceRef.current = null;
   }, []);
+
+  /**
+   * Preserves already-hydrated `routePath`, `stops`, and `diagnostics.rawFeedEntity`
+   * when a slim `/api/v1/buses/nearby` summary arrives for the same bus & shapeId.
+   * Clears geometry immediately if projection is suppressed or shapeId becomes null.
+   */
+  const preserveHydratedBusDetails = useCallback(
+    (prev: BusTelemetry | undefined, incoming: BusTelemetry): BusTelemetry => {
+      if (
+        incoming.projectionSuppressed ||
+        incoming.directionStatus === "suppressed"
+      ) {
+        return {
+          ...incoming,
+          routePath: [],
+          stops: [],
+        };
+      }
+      if (!prev) return incoming;
+
+      const sameShape = Boolean(incoming.shapeId && incoming.shapeId === prev.shapeId);
+      const routePath =
+        incoming.routePath.length >= 2
+          ? incoming.routePath
+          : sameShape && prev.routePath.length >= 2
+            ? prev.routePath
+            : incoming.routePath;
+      const stops =
+        incoming.stops.length > 0
+          ? incoming.stops
+          : sameShape && prev.stops.length > 0
+            ? prev.stops
+            : incoming.stops;
+
+      let diagnostics = incoming.diagnostics;
+      if (
+        diagnostics &&
+        !diagnostics.rawFeedEntity &&
+        prev.diagnostics?.rawFeedEntity
+      ) {
+        diagnostics = {
+          ...diagnostics,
+          rawFeedEntity: prev.diagnostics.rawFeedEntity,
+        };
+      }
+
+      if (
+        routePath === incoming.routePath &&
+        stops === incoming.stops &&
+        diagnostics === incoming.diagnostics
+      ) {
+        return incoming;
+      }
+
+      return {
+        ...incoming,
+        routePath,
+        stops,
+        diagnostics,
+      };
+    },
+    []
+  );
 
   /**
    * Merge incoming feed updates into a Map keyed by vehicleId with:
@@ -228,9 +336,13 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
     ): BusTelemetry[] => {
       const cleaned = sanitizeIncomingFleet(incomingRaw);
       const nowMs = Date.now();
+      recordClientReceivedBuses(cleaned, nowMs);
       const prevCount = busesMapRef.current.size;
+      lastMergeDiscardReasonRef.current = null;
 
-      // Guard against sudden < 50% drops unless confirmed by 2 consecutive polls
+      // Guard against sudden < 50% drops unless confirmed by 2 consecutive polls.
+      // Even when holding the previous list on a glitch, still update matching
+      // vehicles and any open route/selected bus in place so fresh pings are never delayed.
       if (!bypassDropGuard) {
         const dropCheck = shouldAcceptClientDrop({
           previousCount: prevCount,
@@ -240,6 +352,26 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
         pendingDropConfirmedRef.current = dropCheck.nextPendingLowCount;
 
         if (!dropCheck.accept && prevCount > 0) {
+          lastMergeDiscardReasonRef.current =
+            "client_drop_guard_under_50pct_confirm_2_polls";
+          const openRoute = activeRouteKeyRef.current;
+          const openBusId = selectedBusIdRef.current;
+          for (const fresh of cleaned) {
+            if (
+              busesMapRef.current.has(fresh.id) ||
+              fresh.id === openBusId ||
+              (openRoute && busMatchesRouteKey(fresh, openRoute))
+            ) {
+              const prev = busesMapRef.current.get(fresh.id);
+              busesMapRef.current.set(
+                fresh.id,
+                preserveHydratedBusDetails(prev, fresh)
+              );
+              if (!orderedIdsRef.current.includes(fresh.id)) {
+                orderedIdsRef.current = [fresh.id, ...orderedIdsRef.current];
+              }
+            }
+          }
           return orderedIdsRef.current
             .map((id) => busesMapRef.current.get(id))
             .filter((b): b is BusTelemetry => Boolean(b));
@@ -249,16 +381,21 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
         hysteresisMapRef.current = new Map();
       }
 
+      const prevSnapshotMap = busesMapRef.current;
+      const hydratedIncoming = cleaned.map((b) =>
+        preserveHydratedBusDetails(prevSnapshotMap.get(b.id), b)
+      );
+
       const hyst = applyBusHysteresis({
         previous: hysteresisMapRef.current,
-        incoming: cleaned,
+        incoming: hydratedIncoming,
         maxMissedPolls: 3,
         nowUnix: Math.floor(nowMs / 1000),
       });
       hysteresisMapRef.current = hyst.nextMap;
 
       const nextMap = new Map<string, BusTelemetry>();
-      const incomingIds = new Set(cleaned.map((b) => b.id));
+      const incomingIds = new Set(hydratedIncoming.map((b) => b.id));
       for (const bus of hyst.buses) {
         nextMap.set(bus.id, bus);
       }
@@ -366,7 +503,7 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       );
       return ordered;
     },
-    []
+    [preserveHydratedBusDetails]
   );
 
   const resortBusList = useCallback(() => {
@@ -421,11 +558,13 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
           fetchCrowdReports(),
         ]);
         if (!active) return;
-        setLastFetchAt(new Date().toISOString());
+        const fetchedNowMs = Date.now();
+        setLastFetchAt(new Date(fetchedNowMs).toISOString());
         if (nearbyRes.pipelineCounts) {
           setPipelineCounts(nearbyRes.pipelineCounts);
         }
         if (nearbyRes.fromBackend) {
+          setLastFetchAtMs(fetchedNowMs);
           const merged = mergeFleetUpdates(nearbyRes.buses, true);
           const sampleMedian = merged.find(
             (b) => typeof b.fleetMedianPingIntervalSec === "number"
@@ -444,6 +583,17 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
               ? `OK (${nearbyRes.httpStatus ?? 200}, stale)`
               : `OK (${nearbyRes.httpStatus ?? 200})`
           );
+          recordLivePollFetch({
+            scope: "fleet",
+            url: "/api/v1/buses/nearby",
+            httpStatus: nearbyRes.httpStatus ?? 200,
+            durationMs: 0,
+            newestPingTsMs: computeNewestPingTsMs(nearbyRes.buses),
+            busCountForScope: nearbyRes.buses.length,
+            accepted: true,
+            discardReason: null,
+            fetchedAtMs: fetchedNowMs,
+          });
         } else {
           const reason =
             nearbyRes.errorReason ?? "Unable to reach live transit feed";
@@ -458,6 +608,17 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
           setLastFetchStatus(
             nearbyRes.httpStatus ? `HTTP ${nearbyRes.httpStatus}` : "Failed"
           );
+          recordLivePollFetch({
+            scope: "fleet",
+            url: "/api/v1/buses/nearby",
+            httpStatus: nearbyRes.httpStatus ?? null,
+            durationMs: 0,
+            newestPingTsMs: null,
+            busCountForScope: 0,
+            accepted: false,
+            discardReason: reason,
+            fetchedAtMs: fetchedNowMs,
+          });
         }
         if (fetchedReports.length > 0) {
           setReports(fetchedReports);
@@ -488,145 +649,297 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
     };
   }, [mergeFleetUpdates]);
 
-  // WebSocket live stream (merges into keyed Map, never switches selection)
+  const upsertBusesInFleet = useCallback((incoming: BusTelemetry[]) => {
+    const cleaned = sanitizeIncomingFleet(incoming);
+    if (cleaned.length === 0) return;
+    recordClientReceivedBuses(cleaned, Date.now());
+    let changed = false;
+    for (const fresh of cleaned) {
+      const prev = busesMapRef.current.get(fresh.id);
+      const prevTs = prev ? extractBusPingTimestampMs(prev) : null;
+      const nextTs = extractBusPingTimestampMs(fresh);
+      // Never overwrite a newer ping with a strictly older out-of-order ping
+      if (prev && prevTs !== null && nextTs !== null && nextTs < prevTs) {
+        continue;
+      }
+      const mergedBus = preserveHydratedBusDetails(prev, fresh);
+      busesMapRef.current.set(fresh.id, mergedBus);
+      if (!orderedIdsRef.current.includes(fresh.id)) {
+        orderedIdsRef.current = [fresh.id, ...orderedIdsRef.current];
+      }
+      if (pinnedBusRef.current?.id === fresh.id) {
+        pinnedBusRef.current = mergedBus;
+        setPinnedBus(mergedBus);
+      }
+      changed = true;
+    }
+    if (changed) {
+      const nextList = orderedIdsRef.current
+        .map((id) => busesMapRef.current.get(id))
+        .filter((b): b is BusTelemetry => Boolean(b));
+      setBuses(nextList);
+    }
+  }, [preserveHydratedBusDetails]);
+
+  const mergeFleetUpdatesRef = useRef(mergeFleetUpdates);
+  mergeFleetUpdatesRef.current = mergeFleetUpdates;
+  const upsertBusesInFleetRef = useRef(upsertBusesInFleet);
+  upsertBusesInFleetRef.current = upsertBusesInFleet;
+
+  // Lazy-load full bus details (`routePath`, `stops`, `rawFeedEntity`) immediately
+  // whenever a bus is selected (since `/api/v1/buses/nearby` returns slim summaries).
+  useEffect(() => {
+    if (!selectedBusId) return;
+    let cancelled = false;
+    void fetchBusDetailsWithOutcome(selectedBusId).then((outcome) => {
+      if (cancelled) return;
+      if (outcome.kind === "telemetry") {
+        upsertBusesInFleetRef.current([outcome.bus]);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedBusId]);
+
+  // Single stable 10s REST poll scheduler for the shared live fleet + open route/bus:
+  // - Never tears down on phase, route, or selection changes (uses refs for latest values)
+  // - Exponential backoff capped at 30s (10s -> 20s -> 30s), reset to 0 after every success
+  // - Resumes on visibilitychange, window focus, and user interaction (for preview iframes)
+  // - Keeps shared fleet, open route's buses, and selected/pinned bus updated every 10s
+  // - Cleans up 100% of timers and listeners on unmount
   useEffect(() => {
     if (!settings.liveUpdatesEnabled) {
-      setWsConnected(false);
+      updateLivePollingTimerState({
+        timerRunning: false,
+        intervalMs: POLL_BASE_INTERVAL_MS,
+        backoffDelayMs: 0,
+        consecutiveErrors: 0,
+      });
       return;
     }
 
-    const unsubscribe = subscribeLiveBuses(
-      (liveBuses, source) => {
-        const merged = mergeFleetUpdates(liveBuses, false);
-        setBuses(merged);
-        setDataSource(source);
-        setFeedError(false);
-        setFeedErrorReason(null);
-        setLoadingLiveFeed(false);
-      },
-      (connected) => {
-        setWsConnected(connected);
-      }
-    );
-
-    return unsubscribe;
-  }, [settings.liveUpdatesEnabled, mergeFleetUpdates]);
-
-  // Keep pinned/selected city-wide bus telemetry updated without breaking selection
-  useEffect(() => {
-    if (!pinnedBus?.id || !settings.liveUpdatesEnabled) return;
-    const pinnedId = pinnedBus.id;
-    let active = true;
-
-    const pollPinned = async () => {
-      const outcome = await fetchBusDetailsWithOutcome(pinnedId);
-      if (!active || pinnedBusRef.current?.id !== pinnedId) return;
-      if (outcome.kind === "telemetry") {
-        const fresh = outcome.bus;
-        pinnedBusRef.current = fresh;
-        setPinnedBus(fresh);
-        busesMapRef.current.set(fresh.id, fresh);
-        setBuses((prev) =>
-          prev.some((b) => b.id === fresh.id)
-            ? prev.map((b) => (b.id === fresh.id ? fresh : b))
-            : [fresh, ...prev]
-        );
-      }
-    };
-
-    void pollPinned();
-    const timer = setInterval(() => {
-      void pollPinned();
-    }, 4000);
-
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [pinnedBus?.id, settings.liveUpdatesEnabled]);
-
-  // REST polling fallback if WebSocket is offline — preserves previous list with "Updating..." chip during refresh or failures
-  useEffect(() => {
-    if (!settings.liveUpdatesEnabled || wsConnected) return;
     let cancelled = false;
 
-    const runPoll = async () => {
-      if (busesMapRef.current.size > 0) {
-        setIsUpdatingFeed(true);
-      }
-      try {
-        const res = await fetchNearbyBuses(
-          DEFAULT_HYDERABAD_LAT,
-          DEFAULT_HYDERABAD_LON,
-          DEFAULT_RADIUS_KM,
-          undefined,
-          true,
-          showUnverifiedRef.current
-        );
-        if (cancelled) return;
-        setLastFetchAt(new Date().toISOString());
-        if (res.pipelineCounts) {
-          setPipelineCounts(res.pipelineCounts);
+    const scheduler = createStablePollScheduler({
+      baseIntervalMs: POLL_BASE_INTERVAL_MS,
+      maxBackoffMs: POLL_MAX_BACKOFF_MS,
+      onOnlineChange: (offline) => {
+        setIsOffline(offline);
+      },
+      onStateChange: (state) => {
+        updateLivePollingTimerState({
+          timerRunning: state.running,
+          intervalMs: state.intervalMs,
+          backoffDelayMs: state.backoffDelayMs,
+          consecutiveErrors: state.consecutiveErrors,
+        });
+      },
+      pollFn: async () => {
+        if (cancelled) return false;
+        if (busesMapRef.current.size > 0) {
+          setIsUpdatingFeed(true);
         }
-        if (!res.fromBackend) {
-          const reason = res.errorReason ?? "Unable to reach live transit feed";
+
+        const t0 = Date.now();
+        const area = searchAreaRef.current;
+        const openRouteKey = activeRouteKeyRef.current;
+        const openBusId = selectedBusIdRef.current ?? pinnedBusRef.current?.id ?? null;
+
+        try {
+          const [res, routeRes, singleBusOutcome] = await Promise.all([
+            fetchNearbyBuses(
+              area.lat,
+              area.lng,
+              area.radiusKm,
+              undefined,
+              true,
+              showUnverifiedRef.current
+            ),
+            openRouteKey ? fetchRouteLiveBuses(openRouteKey) : Promise.resolve(null),
+            openBusId ? fetchBusDetailsWithOutcome(openBusId) : Promise.resolve(null),
+          ]);
+
+          if (cancelled) return false;
+          const receivedAtMs = Date.now();
+          const durationMs = receivedAtMs - t0;
+          setLastFetchAt(new Date(receivedAtMs).toISOString());
+
+          if (res.pipelineCounts) {
+            setPipelineCounts(res.pipelineCounts);
+          }
+
+          if (!res.fromBackend) {
+            const reason = res.errorReason ?? "Unable to reach live transit feed";
+            if (busesMapRef.current.size === 0) {
+              setDataSource("offline");
+              setFeedError(true);
+            } else {
+              setIsUpdatingFeed(true);
+            }
+            setFeedErrorReason(reason);
+            setLastClientError(reason);
+            setLastFetchStatus(
+              res.httpStatus ? `HTTP ${res.httpStatus}` : "Failed"
+            );
+            recordLivePollFetch({
+              scope: openRouteKey ? "route" : openBusId ? "bus" : "fleet",
+              url: "/api/v1/buses/nearby",
+              httpStatus: res.httpStatus ?? null,
+              durationMs,
+              newestPingTsMs: null,
+              busCountForScope: 0,
+              accepted: false,
+              discardReason: reason,
+              fetchedAtMs: receivedAtMs,
+            });
+            return false;
+          }
+
+          // Combine slim nearby summaries with route buses and full detail payload for openBusId
+          const combinedIncoming =
+            routeRes && routeRes.ok && routeRes.buses.length > 0
+              ? [...res.buses, ...routeRes.buses]
+              : [...res.buses];
+
+          if (singleBusOutcome && singleBusOutcome.kind === "telemetry") {
+            const detailIdx = combinedIncoming.findIndex(
+              (b) => b.id === singleBusOutcome.bus.id
+            );
+            if (detailIdx >= 0) {
+              combinedIncoming[detailIdx] = singleBusOutcome.bus;
+            } else {
+              combinedIncoming.push(singleBusOutcome.bus);
+            }
+          }
+
+          setLastFetchAtMs(receivedAtMs);
+          const merged = mergeFleetUpdatesRef.current(combinedIncoming, false);
+          const dropReason = lastMergeDiscardReasonRef.current;
+
+          const sampleMedian = merged.find(
+            (b) => typeof b.fleetMedianPingIntervalSec === "number"
+          )?.fleetMedianPingIntervalSec;
+          if (typeof sampleMedian === "number") {
+            setFleetMedianPingIntervalSec(sampleMedian);
+          }
+
+          setBuses(merged);
+          setDataSource("live_tgsrtc");
+          setIsOffline(false);
+          setFeedError(false);
+          setFeedErrorReason(null);
+          setLastClientError(null);
+          setIsUpdatingFeed(Boolean(res.stale));
+          setLastFetchStatus(
+            res.stale
+              ? `OK (${res.httpStatus ?? 200}, stale)`
+              : `OK (${res.httpStatus ?? 200})`
+          );
+
+          // Compute newest ping timestamp specifically for the open route/bus scope
+          const diag = getLivePollingDiagnosticsSnapshot();
+          const scopeRoute = openRouteKey ?? diag.activeRouteKey;
+          const scopeBusId = openBusId ?? diag.activeBusId;
+          let scopedBuses: BusTelemetry[];
+          if (scopeBusId) {
+            scopedBuses = combinedIncoming.filter((b) => b.id === scopeBusId);
+          } else if (scopeRoute) {
+            scopedBuses = combinedIncoming.filter((b) =>
+              busMatchesRouteKey(b, scopeRoute)
+            );
+          } else {
+            scopedBuses = combinedIncoming;
+          }
+
+          const newestPingTsMs = computeNewestPingTsMs(scopedBuses);
+          let discardReason: string | null = dropReason;
+          if (
+            !discardReason &&
+            singleBusOutcome &&
+            singleBusOutcome.kind === "missing"
+          ) {
+            discardReason = "bus_not_found_404";
+          } else if (
+            !discardReason &&
+            singleBusOutcome &&
+            singleBusOutcome.kind === "error"
+          ) {
+            discardReason = "single_bus_fetch_error";
+          }
+
+          recordLivePollFetch({
+            scope: scopeBusId ? "bus" : scopeRoute ? "route" : "fleet",
+            url: scopeRoute
+              ? `/api/v1/buses/nearby + search?q=${encodeURIComponent(scopeRoute)}`
+              : singleBusOutcome
+                ? singleBusOutcome.url
+                : "/api/v1/buses/nearby",
+            httpStatus: res.httpStatus ?? 200,
+            durationMs,
+            newestPingTsMs,
+            busCountForScope: scopedBuses.length,
+            accepted: !discardReason,
+            discardReason,
+            fetchedAtMs: receivedAtMs,
+          });
+
+          return true;
+        } catch (err: unknown) {
+          if (cancelled) return false;
+          const msg =
+            err instanceof Error && err.message ? err.message : "Polling error";
           if (busesMapRef.current.size === 0) {
             setDataSource("offline");
             setFeedError(true);
           } else {
-            // Keep previous list visible with "Updating..." chip; never flash 0 or 1
             setIsUpdatingFeed(true);
           }
-          setFeedErrorReason(reason);
-          setLastClientError(reason);
-          setLastFetchStatus(
-            res.httpStatus ? `HTTP ${res.httpStatus}` : "Failed"
-          );
-          return;
+          setFeedErrorReason(msg);
+          setLastClientError(msg);
+          setLastFetchStatus("Error");
+          setLastFetchAt(new Date().toISOString());
+          recordLivePollFetch({
+            scope: openRouteKey ? "route" : openBusId ? "bus" : "fleet",
+            url: "/api/v1/buses/nearby",
+            httpStatus: null,
+            durationMs: Date.now() - t0,
+            newestPingTsMs: null,
+            busCountForScope: 0,
+            accepted: false,
+            discardReason: msg,
+          });
+          return false;
         }
-        const merged = mergeFleetUpdates(res.buses, false);
-        const sampleMedian = merged.find(
-          (b) => typeof b.fleetMedianPingIntervalSec === "number"
-        )?.fleetMedianPingIntervalSec;
-        if (typeof sampleMedian === "number") {
-          setFleetMedianPingIntervalSec(sampleMedian);
-        }
-        setBuses(merged);
-        setDataSource("live_tgsrtc");
-        setFeedError(false);
-        setFeedErrorReason(null);
-        setLastClientError(null);
-        setIsUpdatingFeed(Boolean(res.stale));
-        setLastFetchStatus(
-          res.stale
-            ? `OK (${res.httpStatus ?? 200}, stale)`
-            : `OK (${res.httpStatus ?? 200})`
-        );
-      } catch (err: unknown) {
-        if (cancelled) return;
-        const msg =
-          err instanceof Error && err.message ? err.message : "Polling error";
-        if (busesMapRef.current.size === 0) {
-          setDataSource("offline");
-          setFeedError(true);
-        } else {
-          setIsUpdatingFeed(true);
-        }
-        setFeedErrorReason(msg);
-        setLastClientError(msg);
-        setLastFetchStatus("Error");
-        setLastFetchAt(new Date().toISOString());
-      }
-    };
+      },
+    });
 
-    const timer = setInterval(() => {
-      void runPoll();
-    }, 15000);
+    schedulerRef.current = scheduler;
+    // Start scheduled 10s loop (initial hydration already ran on mount, so schedule next 10s)
+    scheduler.start({ immediate: false });
+
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      scheduler.stop();
+      if (schedulerRef.current === scheduler) {
+        schedulerRef.current = null;
+      }
     };
-  }, [settings.liveUpdatesEnabled, wsConnected, mergeFleetUpdates]);
+  }, [settings.liveUpdatesEnabled]);
+
+  // Keep browser online/offline state synchronized even if polling is paused
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setIsOffline(typeof navigator !== "undefined" && navigator.onLine === false);
+    const onOffline = () => setIsOffline(true);
+    const onOnline = () => setIsOffline(false);
+    window.addEventListener("offline", onOffline);
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("offline", onOffline);
+      window.removeEventListener("online", onOnline);
+    };
+  }, []);
 
   const toggleFavorite = useCallback((busId: string) => {
     setFavorites((prev) =>
@@ -815,6 +1128,7 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       radiusKm = DEFAULT_RADIUS_KM,
       opts?: { includeUnverified?: boolean; bypassDropGuard?: boolean }
     ) => {
+      searchAreaRef.current = { lat, lng, radiusKm };
       const incUnv = opts?.includeUnverified ?? showUnverifiedRef.current;
       if (busesMapRef.current.size === 0) {
         setLoadingLiveFeed(true);
@@ -823,11 +1137,13 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       }
       try {
         const res = await fetchNearbyBuses(lat, lng, radiusKm, undefined, true, incUnv);
-        setLastFetchAt(new Date().toISOString());
+        const receivedAtMs = Date.now();
+        setLastFetchAt(new Date(receivedAtMs).toISOString());
         if (res.pipelineCounts) {
           setPipelineCounts(res.pipelineCounts);
         }
         if (res.fromBackend) {
+          setLastFetchAtMs(receivedAtMs);
           const merged = mergeFleetUpdates(
             res.buses,
             true,
@@ -899,11 +1215,21 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
   );
 
   const retryLiveFeed = useCallback(async () => {
+    schedulerRef.current?.resetBackoff();
     await refreshNearbyAt(
       DEFAULT_HYDERABAD_LAT,
       DEFAULT_HYDERABAD_LON,
       DEFAULT_RADIUS_KM
     );
+  }, [refreshNearbyAt]);
+
+  const checkForUpdatesNow = useCallback(async () => {
+    if (schedulerRef.current && schedulerRef.current.isRunning()) {
+      await schedulerRef.current.triggerNow({ resetBackoff: true });
+      return;
+    }
+    const area = searchAreaRef.current;
+    await refreshNearbyAt(area.lat, area.lng, area.radiusKm);
   }, [refreshNearbyAt]);
 
   const pinBus = useCallback(
@@ -953,6 +1279,7 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       dataSource,
       loadingLiveFeed,
       isUpdatingFeed,
+      isOffline,
       feedError,
       feedErrorReason,
       pipelineCounts,
@@ -964,7 +1291,9 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       lastFetchStatus,
       lastClientError,
       lastFetchAt,
+      lastFetchAtMs,
       retryLiveFeed,
+      checkForUpdatesNow,
       selectedBusId,
       setSelectedBusId,
       pinnedBus,
@@ -987,6 +1316,9 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       getBusById,
       refreshNearbyAt,
       ensureBusInList,
+      upsertBusesInFleet,
+      activeRouteKey,
+      setActiveRouteKey,
       activeArrivalBanner,
       dismissArrivalBanner,
       signalToastMessage,
@@ -1002,6 +1334,7 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       dataSource,
       loadingLiveFeed,
       isUpdatingFeed,
+      isOffline,
       feedError,
       feedErrorReason,
       pipelineCounts,
@@ -1012,7 +1345,9 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       lastFetchStatus,
       lastClientError,
       lastFetchAt,
+      lastFetchAtMs,
       retryLiveFeed,
+      checkForUpdatesNow,
       selectedBusId,
       setSelectedBusId,
       pinnedBus,
@@ -1033,6 +1368,9 @@ export function TransitProvider({ children }: { children: React.ReactNode }) {
       getBusById,
       refreshNearbyAt,
       ensureBusInList,
+      upsertBusesInFleet,
+      activeRouteKey,
+      setActiveRouteKey,
       activeArrivalBanner,
       dismissArrivalBanner,
       signalToastMessage,

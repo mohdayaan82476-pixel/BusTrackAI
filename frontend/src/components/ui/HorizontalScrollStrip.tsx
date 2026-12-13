@@ -43,18 +43,28 @@ export function HorizontalScrollStrip({
     const el = scrollRef.current;
     if (!el) return;
 
-    updateScrollArrows();
+    let rafId = 0;
+    const scheduleUpdate = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        updateScrollArrows();
+      });
+    };
+
+    scheduleUpdate();
 
     const onScroll = () => updateScrollArrows();
     el.addEventListener("scroll", onScroll, { passive: true });
 
     const observer =
       typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => updateScrollArrows())
+        ? new ResizeObserver(scheduleUpdate)
         : null;
     observer?.observe(el);
 
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       el.removeEventListener("scroll", onScroll);
       observer?.disconnect();
     };
@@ -135,9 +145,11 @@ export function HorizontalScrollStrip({
           type="button"
           onClick={() => scrollByStep(-scrollStep)}
           aria-label="Scroll left"
-          className="absolute left-0 top-1/2 z-20 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-line bg-surface text-ink shadow-float transition-colors hover:bg-subtle active:scale-95"
+          className="group/btn absolute -left-2 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full text-ink active:scale-95"
         >
-          <ChevronLeft className="h-4 w-4" />
+          <span className="flex h-7 w-7 items-center justify-center rounded-full border border-line bg-surface shadow-float transition-colors group-hover/btn:bg-subtle">
+            <ChevronLeft className="h-4 w-4" />
+          </span>
         </button>
       )}
 
@@ -162,9 +174,11 @@ export function HorizontalScrollStrip({
           type="button"
           onClick={() => scrollByStep(scrollStep)}
           aria-label="Scroll right"
-          className="absolute right-0 top-1/2 z-20 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border border-line bg-surface text-ink shadow-float transition-colors hover:bg-subtle active:scale-95"
+          className="group/btn absolute -right-2 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full text-ink active:scale-95"
         >
-          <ChevronRight className="h-4 w-4" />
+          <span className="flex h-7 w-7 items-center justify-center rounded-full border border-line bg-surface shadow-float transition-colors group-hover/btn:bg-subtle">
+            <ChevronRight className="h-4 w-4" />
+          </span>
         </button>
       )}
     </div>
